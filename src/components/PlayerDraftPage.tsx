@@ -539,7 +539,11 @@ export default function PlayerDraftPage() {
   const isAdmin = profile?.role === "admin";
   const participantAssigned = Boolean(user && draft && draft.participants.some((participant) => participant.userId === user.uid));
   const hasPlayAccess = Boolean(isAdmin || participantAssigned);
-  const currentUserParticipant = draft?.participants.find((participant) => participant.userId === user?.uid) ?? null;
+  const currentUserParticipants = useMemo(
+    () => draft?.participants.filter((participant) => participant.userId === user?.uid) ?? [],
+    [draft, user?.uid],
+  );
+  const currentUserParticipant = currentUserParticipants[0] ?? null;
   const accessMessage = user && draft && !hasPlayAccess ? "Nejste účastníkem tohoto draftu." : null;
   const isCurrentUserTurn = Boolean(
     user &&
@@ -611,13 +615,13 @@ export default function PlayerDraftPage() {
   }, [availableItems, teamSearch]);
 
   const myPickedTeams = useMemo(() => {
-    if (!draft || !currentUserParticipant) {
+    if (!draft || currentUserParticipants.length === 0) {
       return [] as DraftItem[];
     }
-    return currentUserParticipant.picks
+    return currentUserParticipants.flatMap((participant) => participant.picks)
       .map((pickedItemId) => draft.draftItems.find((item) => item.id === pickedItemId))
       .filter((item): item is DraftItem => Boolean(item));
-  }, [draft, currentUserParticipant]);
+  }, [draft, currentUserParticipants]);
 
   const currentRound = draft
     ? Math.floor(draft.currentPickIndex / Math.max(1, draft.participantCount)) + 1

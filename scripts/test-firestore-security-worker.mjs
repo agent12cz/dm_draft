@@ -1426,6 +1426,123 @@ assert.deepEqual(ownAccess.playerPriorities, ["team-b", "team-a"]);
 assert.equal(ownAccess.participants[1].userId, undefined);
 console.log("✓ Foreign targets and unassigned accounts are rejected without changing any player's priorities");
 
+await operation("owner", "draft.create", {
+  draftId: "MULTI-POSITION",
+  data: {
+    title: "Multiple positions",
+    status: "waiting",
+    turnDurationSeconds: 15,
+    participantCount: 4,
+    participants: [
+      { id: "position-1", name: "Player One · pozice 1", picks: [] },
+      { id: "position-2", name: "Player One · pozice 2", picks: [] },
+      { id: "invited-position", name: "Player One · pozice 3", picks: [], status: "pending-registration" },
+      { id: "join-position", name: "Pozice pro připojení", picks: [] },
+    ],
+    pickOrder: buildSnakeOrder(4, 5),
+    draftItems: ["team-a", "team-b", "team-c", "team-d", "team-e"].map((id) => ({ id, name: id })),
+    availableItemIds: ["team-a", "team-b", "team-c", "team-d", "team-e"],
+    teamRanking: ["team-a", "team-b", "team-c", "team-d", "team-e"],
+    history: [],
+  },
+});
+const multiPositionOwnerView = await operation("owner", "draft.access", { draftId: "MULTI-POSITION" });
+await operation("owner", "draft.update", {
+  draftId: "MULTI-POSITION",
+  updates: {
+    participants: multiPositionOwnerView.participants.map((participant, index) => ({
+      ...participant,
+      ...(index < 2 ? { userId: "player-1", uid: "player-1", status: "ready" } : {}),
+    })),
+  },
+});
+const multiPositionInvitation = await operation("owner", "invite.create", {
+  draftId: "MULTI-POSITION",
+  participantIds: ["invited-position"],
+});
+assert.equal(
+  (await operation("player-1", "invite.claim", { token: multiPositionInvitation.token })).status,
+  "claimed",
+);
+assert.deepEqual(
+  firestore.read("draftPrivate/MULTI-POSITION").participants.map((participant) => participant.userId),
+  ["player-1", "player-1", "player-1", ""],
+);
+assert.equal((await operation("player-1", "draft.join", { draftId: "MULTI-POSITION" })).status, "joined");
+assert.deepEqual(
+  firestore.read("draftPrivate/MULTI-POSITION").participants.map((participant) => participant.userId),
+  ["player-1", "player-1", "player-1", ""],
+);
+assert.equal((await operation("player-2", "draft.join", { draftId: "MULTI-POSITION" })).participantIndex, 3);
+const multiPositionAccess = await operation("player-1", "draft.access", { draftId: "MULTI-POSITION" });
+assert.deepEqual(
+  multiPositionAccess.participants.map((participant) => participant.userId ?? ""),
+  ["player-1", "player-1", "player-1", ""],
+);
+assert.equal(new Set(multiPositionAccess.participants.slice(0, 3).map((participant) => participant.id)).size, 3);
+assert.deepEqual(multiPositionAccess.playerPriorities, []);
+await operation("player-1", "draft.priorities", {
+  draftId: "MULTI-POSITION",
+  priorities: ["team-c", "team-b", "team-a", "team-d", "team-e"],
+});
+const multiPositionStartView = await operation("owner", "draft.access", { draftId: "MULTI-POSITION" });
+await operation("owner", "draft.start", {
+  draftId: "MULTI-POSITION",
+  participants: multiPositionStartView.participants,
+  teamRanking: ["team-a", "team-b", "team-c", "team-d", "team-e"],
+});
+await assert.rejects(
+  operation("player-2", "draft.pick", {
+    draftId: "MULTI-POSITION",
+    itemId: "team-c",
+    expectedPickIndex: 0,
+  }),
+  (error) => error.status === 403,
+);
+await operation("player-1", "draft.pick", {
+  draftId: "MULTI-POSITION",
+  itemId: "team-c",
+  expectedPickIndex: 0,
+});
+async function expireMultiPositionTurn() {
+  const currentDraft = firestore.read("publicDrafts/MULTI-POSITION");
+  firestore.seed("publicDrafts/MULTI-POSITION", {
+    ...currentDraft,
+    turnStartedAt: {
+      __firestoreTimestamp: true,
+      value: new Date(Date.now() - 30_000).toISOString(),
+    },
+  });
+}
+for (const [userId, expectedPickIndex, expectedItemId, expectedParticipantIndex] of [
+  ["player-1", 1, "team-b", 1],
+  ["player-1", 2, "team-a", 2],
+  ["player-2", 3, "team-d", 3],
+  ["player-2", 4, "team-e", 3],
+]) {
+  await expireMultiPositionTurn();
+  const outcome = await runImmediateDraftPick(
+    env,
+    { draftId: "MULTI-POSITION", userId, expectedPickIndex },
+    firestore.fetchMock,
+  );
+  assert.equal(outcome.status, "picked");
+  assert.equal(outcome.itemId, expectedItemId);
+  assert.equal(
+    firestore.read("publicDrafts/MULTI-POSITION").history.at(-1).participantIndex,
+    expectedParticipantIndex,
+  );
+}
+assert.deepEqual(
+  firestore.read("publicDrafts/MULTI-POSITION").participants.map((participant) => participant.picks),
+  [["team-c"], ["team-b"], ["team-a"], ["team-d", "team-e"]],
+);
+assert.equal(
+  (await operation("player-1", "draft.access", { draftId: "MULTI-POSITION" })).playerPriorities[0],
+  "team-c",
+);
+console.log("✓ Multiple assignments, personal invites, code joins, turn authorization, shared priorities and timed autopicks work by seat");
+
 firestore.seed("drafts/LEGACY", {
   title: "Ownerless legacy draft",
   status: "waiting",

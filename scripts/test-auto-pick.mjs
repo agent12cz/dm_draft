@@ -212,6 +212,28 @@ function draftFixture(overrides = {}) {
 }
 
 {
+  const draft = draftFixture({
+    participants: [
+      { userId: "player-1", name: "Player 1 · pozice 1", picks: [] },
+      { userId: "player-1", name: "Player 1 · pozice 2", picks: [] },
+    ],
+    pickOrder: [0, 1],
+    currentPickIndex: 0,
+    playerPriorities: { "player-1": ["team-b", "team-a", "team-c"] },
+  });
+  const firstPick = buildAutomaticPickUpdate(draft);
+  assert.equal(firstPick?.history.at(-1)?.participantIndex, 0);
+  assert.equal(firstPick?.history.at(-1)?.itemId, "team-b");
+  const secondPick = buildAutomaticPickUpdate({
+    ...draft,
+    ...firstPick,
+  });
+  assert.equal(secondPick?.history.at(-1)?.participantIndex, 1);
+  assert.equal(secondPick?.history.at(-1)?.itemId, "team-a");
+  console.log("✓ One player's private priorities apply independently to each assigned position");
+}
+
+{
   const update = buildAutomaticPickUpdate(draftFixture());
   assert.equal(update?.history.at(-1)?.itemId, "team-c");
   assert.equal(update?.history.at(-1)?.autoPickReason, "organizer-ranking");
