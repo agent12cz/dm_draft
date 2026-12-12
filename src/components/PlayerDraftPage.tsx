@@ -539,7 +539,11 @@ export default function PlayerDraftPage() {
   const isAdmin = profile?.role === "admin";
   const participantAssigned = Boolean(user && draft && draft.participants.some((participant) => participant.userId === user.uid));
   const hasPlayAccess = Boolean(isAdmin || participantAssigned);
-  const currentUserParticipant = draft?.participants.find((participant) => participant.userId === user?.uid) ?? null;
+  const currentUserParticipants = useMemo(
+    () => draft?.participants.filter((participant) => participant.userId === user?.uid) ?? [],
+    [draft, user?.uid],
+  );
+  const currentUserParticipant = currentUserParticipants[0] ?? null;
   const accessMessage = user && draft && !hasPlayAccess ? "Nejste účastníkem tohoto draftu." : null;
   const isCurrentUserTurn = Boolean(
     user &&
@@ -611,13 +615,13 @@ export default function PlayerDraftPage() {
   }, [availableItems, teamSearch]);
 
   const myPickedTeams = useMemo(() => {
-    if (!draft || !currentUserParticipant) {
+    if (!draft || currentUserParticipants.length === 0) {
       return [] as DraftItem[];
     }
-    return currentUserParticipant.picks
+    return currentUserParticipants.flatMap((participant) => participant.picks)
       .map((pickedItemId) => draft.draftItems.find((item) => item.id === pickedItemId))
       .filter((item): item is DraftItem => Boolean(item));
-  }, [draft, currentUserParticipant]);
+  }, [draft, currentUserParticipants]);
 
   const currentRound = draft
     ? Math.floor(draft.currentPickIndex / Math.max(1, draft.participantCount)) + 1
@@ -1563,8 +1567,8 @@ export default function PlayerDraftPage() {
                                   key={item.id}
                                   className={`group relative flex flex-col items-center justify-between rounded-2xl border p-4 text-center transition-all ${
                                     canPickTeam
-                                      ? "border-slate-800/90 bg-slate-950/70 hover:border-[#18C964] hover:bg-slate-900/90 hover:shadow-[0_0_25px_rgba(24,201,100,0.25)] hover:-translate-y-1"
-                                      : "border-slate-800/50 bg-slate-950/40 opacity-70"
+                                      ? "border-slate-800/90 bg-white hover:border-[#18C964] hover:bg-slate-100 hover:shadow-[0_0_25px_rgba(24,201,100,0.25)] hover:-translate-y-1"
+                                      : "border-slate-800/50 bg-white opacity-70"
                                   }`}
                                 >
                                   <div className="flex h-20 w-full items-center justify-center p-1">
@@ -1572,11 +1576,11 @@ export default function PlayerDraftPage() {
                                       item={item}
                                       width={72}
                                       height={72}
-                                      className="h-16 w-16 drop-shadow-[0_4px_10px_rgba(0,0,0,0.8)] transition-transform duration-200 group-hover:scale-110 sm:h-18 sm:w-18"
+                                      className="h-16 w-16  transition-transform duration-200 group-hover:scale-110 sm:h-18 sm:w-18"
                                     />
                                   </div>
 
-                                  <p className="mt-2.5 min-h-[2.5em] w-full min-w-0 text-xs font-bold leading-tight text-white transition group-hover:text-[#8ef0b5] sm:text-sm">
+                                  <p className="mt-2.5 min-h-[2.5em] w-full min-w-0 text-xs font-bold leading-tight text-slate-900 transition group-hover:text-green-700 sm:text-sm">
                                     {getTeamNameLines(item).map((line, index) => (
                                       <span key={index} className="block truncate" title={line}>{line}</span>
                                     ))}
@@ -1593,7 +1597,7 @@ export default function PlayerDraftPage() {
                                         {isSubmittingPick ? "Ukládám…" : "Vybrat"}
                                       </button>
                                     ) : (
-                                      <span className="block w-full rounded-xl border border-slate-800/80 bg-slate-900/60 py-1.5 text-center text-[11px] font-semibold text-slate-500">
+                                     <span className="block w-full rounded-xl border border-slate-400 bg-slate-200 py-1.5 text-center text-[11px] font-semibold text-slate-900">
                                         {isTurnExpired ? "Čas vypršel" : "Čeká na tah"}
                                       </span>
                                     )}

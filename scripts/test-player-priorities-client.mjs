@@ -249,6 +249,30 @@ cleanup();
 console.log("✓ Public snapshots obtain the participant UID and own priorities from authorized private access");
 
 reset();
+draft.participants = [
+  { id: "p1", name: "Player One · pozice 1", userId: user.uid, picks: ["team-a"] },
+  { id: "p2", name: "Player One · pozice 2", userId: user.uid, picks: ["team-b"] },
+];
+snapshotData = draft;
+render();
+const multiplePositionsCleanup = effects[0]();
+await flush();
+const multiplePositionMarkup = renderToStaticMarkup(render());
+const myTeamsStart = multiplePositionMarkup.indexOf("Moje týmy");
+const participantsStart = multiplePositionMarkup.indexOf("Přehled účastníků", myTeamsStart);
+assert.ok(myTeamsStart >= 0 && participantsStart > myTeamsStart);
+const myTeamsMarkup = multiplePositionMarkup.slice(myTeamsStart, participantsStart);
+assert.match(myTeamsMarkup, /Team A/);
+assert.match(myTeamsMarkup, /Team B/);
+multiplePositionsCleanup();
+draft.participants = [
+  { id: "p1", name: "Player One", userId: user.uid, picks: [] },
+  { id: "p2", name: "Player Two", userId: "player-2", picks: [] },
+];
+snapshotData = draft;
+console.log("✓ My Teams combines picks from every position assigned to the signed-in player");
+
+reset();
 render();
 const stopAnnouncements = effects[0]();
 await flush();

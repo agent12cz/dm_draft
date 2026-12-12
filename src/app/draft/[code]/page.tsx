@@ -858,12 +858,6 @@ function DraftDetailPageContent() {
     }
 
     const selectedUserId = (userId ?? "").trim();
-    const alreadyAssigned = draft.participants.some((participant, index) => index !== participantIndex && getResolvedParticipantUserId(participant) === selectedUserId);
-    if (alreadyAssigned) {
-      setError("Tento uživatel je již v draftu přiřazen.");
-      return;
-    }
-
     const currentParticipant = draft.participants[participantIndex];
     const resolvedDisplayName = displayName?.trim() || "";
     const resolvedEmail = email?.trim() || "";
