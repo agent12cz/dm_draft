@@ -14,6 +14,7 @@ import { getTimeLeftForTurn, getTurnKey, type TurnCountdown } from "@/lib/turnCo
 import { startInstantAutoPick } from "@/lib/instantAutoPick";
 import { usePlayerSounds } from "@/lib/playerSounds";
 import { useAuth } from "@/components/AuthProvider";
+import { getUserRole } from "@/lib/roles";
 import { DraftChat } from "@/components/DraftChat";
 import { PickAnnouncement } from "@/components/PickAnnouncement";
 import { PickHistoryTracker, type PickAnnouncement as PickEvent } from "@/lib/pickAnnouncements";
@@ -536,7 +537,7 @@ export default function PlayerDraftPage() {
 
   const currentParticipantIndex = draft?.pickOrder[draft.currentPickIndex] ?? null;
   const currentParticipant = draft && currentParticipantIndex !== null ? draft.participants[currentParticipantIndex] : null;
-  const isAdmin = profile?.role === "admin";
+  const isAdmin = getUserRole(profile?.role) === "superadmin";
   const participantAssigned = Boolean(user && draft && draft.participants.some((participant) => participant.userId === user.uid));
   const hasPlayAccess = Boolean(isAdmin || participantAssigned);
   const currentUserParticipants = useMemo(

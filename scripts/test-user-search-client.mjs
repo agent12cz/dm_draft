@@ -186,11 +186,11 @@ async function executeSearch() {
 state[0] = fixture;
 state[1] = false;
 state[3] = [""];
-state[13] = "da";
-state[15] = 0;
+state[12] = "da";
+state[14] = 0;
 let cleanup = await executeSearch();
 assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), { operation: "draft.search-users", payload: { draftId: "HM85L", prefix: "da" } });
-assert.equal(state[14][0].uid, "dan");
+assert.equal(state[13][0].uid, "dan");
 const candidate = find(render(), (node) => node.type === "button" && node.key === "dan");
 assert.ok(candidate);
 candidate.props.onClick();
@@ -205,8 +205,8 @@ assert.equal(assignment.payload.options.waiting, true);
 cleanup();
 console.log("✓ Search uses the draft ID and prefix; assigning a UID-only result uses the guarded Worker update");
 
-state[13] = "da";
-state[15] = 0;
+state[12] = "da";
+state[14] = 0;
 searchFailure = new Error("K této operaci nemáte oprávnění.");
 cleanup = await executeSearch();
 const failedMarkup = renderToStaticMarkup(render());
@@ -222,13 +222,13 @@ searchResponse = new Promise((resolve) => { resolveOld = resolve; });
 cleanup = searchEffect();
 const oldSearch = timers[0].callback();
 cleanup();
-state[13] = "new";
+state[12] = "new";
 searchResponse = { users: [{ uid: "new", displayName: "New" }] };
 const nextCleanup = await executeSearch();
 resolveOld({ users: [{ uid: "old", displayName: "Old" }] });
 await oldSearch;
-assert.equal(state[14][0].uid, "new");
-assert.equal(state[21], false);
+assert.equal(state[13][0].uid, "new");
+assert.equal(state[20], false);
 nextCleanup();
 console.log("✓ Late responses cannot overwrite a newer search");
 
@@ -236,15 +236,15 @@ state[0] = {
   ...fixture,
   participants: [{ ...fixture.participants[0], name: "Guest", status: "pending-registration" }],
 };
-state[17] = ["slot"];
+state[16] = ["slot"];
 const createInvitation = find(render(), (node) =>
   node.type === "button" && node.props.children === "Vytvořit pozvánku (1)",
 );
 assert.ok(createInvitation);
 createInvitation.props.onClick();
 for (let index = 0; index < 30; index++) await Promise.resolve();
-assert.equal(state[18], `https://draft.example.test/invite#${invitationToken}`);
-assert.equal(copiedInvitationLink, state[18]);
+assert.equal(state[17], `https://draft.example.test/invite#${invitationToken}`);
+assert.equal(copiedInvitationLink, state[17]);
 const invitationUrl = new URL(copiedInvitationLink);
 assert.equal(invitationUrl.pathname, "/invite");
 assert.equal(invitationUrl.search, "");
@@ -258,22 +258,33 @@ console.log("✓ Generated and copied invitations keep the token only in the URL
 render();
 const unsubscribeDraft = effects[0]();
 for (let index = 0; index < 30; index++) await Promise.resolve();
-const snapshot = { id: fixture.id, exists: () => true, data: () => fixture };
-draftSnapshotCallback(snapshot);
-draftSnapshotCallback(snapshot);
-assert.equal(pendingDraftAccess.length, 2);
+const firstSnapshot = {
+  id: fixture.id,
+  exists: () => true,
+  data: () => ({ ...fixture, updatedAt: "first" }),
+};
+const latestSnapshot = {
+  id: fixture.id,
+  exists: () => true,
+  data: () => ({ ...fixture, updatedAt: "latest" }),
+};
+draftSnapshotCallback(firstSnapshot);
+draftSnapshotCallback(latestSnapshot);
+draftSnapshotCallback(latestSnapshot);
+assert.equal(pendingDraftAccess.length, 1);
 const rawParticipants = [{ id: "slot", name: "", picks: [], userId: "", uid: "", email: "", participantId: "slot", participantPin: null, joinedAt: null }];
+pendingDraftAccess[0]({ authorized: true, role: "owner", participants: [{ ...rawParticipants[0], name: "Stale response" }] });
+for (let index = 0; index < 30; index++) await Promise.resolve();
+assert.equal(pendingDraftAccess.length, 2);
 pendingDraftAccess[1]({ authorized: true, role: "owner", participants: rawParticipants });
 for (let index = 0; index < 30; index++) await Promise.resolve();
 assert.equal(state[0].participantSnapshot, rawParticipants);
 assert.equal(state[0].participants[0].name, "Účastník 1");
 assert.equal(state[0].participants[0].pickCount, 0);
-pendingDraftAccess[0]({ authorized: true, role: "owner", participants: [{ ...rawParticipants[0], name: "Stale response" }] });
-for (let index = 0; index < 30; index++) await Promise.resolve();
 assert.equal(state[0].participantSnapshot, rawParticipants);
-state[13] = "da";
-state[14] = [{ uid: "dan", displayName: "Dan" }];
-state[15] = 0;
+state[12] = "da";
+state[13] = [{ uid: "dan", displayName: "Dan" }];
+state[14] = 0;
 const snapshotCandidate = find(render(), (node) => node.type === "button" && node.key === "dan");
 assert.ok(snapshotCandidate);
 snapshotCandidate.props.onClick();

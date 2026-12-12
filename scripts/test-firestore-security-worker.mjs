@@ -7,10 +7,15 @@ import {
   runImmediateDraftPick,
   runExpiredDraftPicks,
   runLegacyDraftPrivacyMigration,
+  runProductOwnershipMigration,
+  runUserRoleMigration,
+  VERIFIED_PRODUCT_MIGRATION_OWNER_UID,
 } from "../workers/firestore.ts";
 import { resetRateLimits } from "../workers/rateLimit.ts";
 import { buildSnakeOrder, defaultDraftItems } from "../src/lib/snakeDraft.ts";
 import { getTeamsForSport } from "../src/lib/sportsTeams.ts";
+import { createSportRankingKey } from "../src/lib/rankings.ts";
+import { getUserRole } from "../src/lib/roles.ts";
 
 const PROJECT_ID = "dm-draft-security-test";
 const serviceAccount = await crypto.subtle.generateKey(
@@ -302,7 +307,7 @@ const firestore = createFirestoreMock({
     uid: "owner",
     email: "owner@example.test",
     displayName: "Owner",
-    role: "participant",
+    role: "organizer",
   },
   "users/player-1": {
     uid: "player-1",
@@ -321,12 +326,31 @@ const firestore = createFirestoreMock({
     email: "stranger@example.test",
     displayName: "Stranger",
     role: "participant",
+    preferences: { theme: "dark" },
   },
   "users/global-admin": {
     uid: "global-admin",
     email: "admin@example.test",
     displayName: "Global Admin",
     role: "admin",
+  },
+  "users/organizer-2": {
+    uid: "organizer-2",
+    email: "organizer2@example.test",
+    displayName: "Other Organizer",
+    role: "organizer",
+  },
+  "users/superadmin": {
+    uid: "superadmin",
+    email: "superadmin@example.test",
+    displayName: "Superadmin",
+    role: "superadmin",
+  },
+  "users/demoted-owner": {
+    uid: "demoted-owner",
+    email: "demoted-owner@example.test",
+    displayName: "Demoted Owner",
+    role: "player",
   },
 });
 
@@ -340,6 +364,60 @@ async function operation(actorId, name, payload = {}) {
   );
 }
 
+firestore.seed("publicDrafts/owner-draft", {
+  code: "OWNER1",
+  title: "Owner draft",
+  status: "waiting",
+  ownerUserId: "forged-public-owner",
+});
+firestore.seed("draftPrivate/owner-draft", { ownerUserId: "owner" });
+firestore.seed("publicDrafts/other-organizer-draft", {
+  code: "ORG21",
+  title: "Other organizer draft",
+  status: "waiting",
+});
+firestore.seed("draftPrivate/other-organizer-draft", { ownerUserId: "organizer-2" });
+firestore.seed("publicDrafts/ownerless-draft", {
+  code: "OLD01",
+  title: "Ownerless draft",
+  status: "waiting",
+});
+const ownedDrafts = await operation("owner", "draft.list");
+assert.deepEqual(ownedDrafts.drafts.map(({ id }) => id), ["owner-draft"]);
+assert.equal(ownedDrafts.drafts[0].ownerUserId, undefined);
+const allDrafts = await operation("global-admin", "draft.list");
+assert.deepEqual(
+  allDrafts.drafts.map(({ id }) => id).sort(),
+  ["other-organizer-draft", "owner-draft", "ownerless-draft"],
+);
+await assert.rejects(
+  operation("player-1", "draft.list"),
+  (error) => error.status === 403,
+);
+console.log("✓ Draft list returns only organizer-owned drafts and all drafts to superadmins");
+
+await assert.rejects(
+  operation("player-1", "product.create", {
+    product: { name: "Player box", season: "2026/27", defaultPrice: 1 },
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("player-1", "product.list"),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("owner", "product.create", {
+    product: {
+      name: "Forged owner box",
+      season: "2026/27",
+      defaultPrice: 1,
+      createdByUid: "global-admin",
+    },
+  }),
+  (error) => error.status === 400,
+);
+
 const createdBasketballBox = await operation("global-admin", "product.create", {
   product: {
     name: "NBA hobby box",
@@ -352,6 +430,138 @@ const createdBasketballBox = await operation("global-admin", "product.create", {
 });
 assert.equal(firestore.read(`products/${createdBasketballBox.productId}`).sport, "NBA");
 assert.equal(firestore.read(`products/${createdBasketballBox.productId}`).active, true);
+assert.equal(firestore.read(`products/${createdBasketballBox.productId}`).createdByUid, "global-admin");
+assert.equal(firestore.read(`products/${createdBasketballBox.productId}`).archived, false);
+
+const ownerBox = await operation("owner", "product.create", {
+  product: {
+    name: "Organizer NHL box",
+    season: "2026/27",
+    defaultPrice: 1500,
+    active: true,
+    sport: "NHL",
+  },
+});
+assert.equal(firestore.read(`products/${ownerBox.productId}`).createdByUid, "owner");
+assert.equal(firestore.read(`products/${ownerBox.productId}`).active, true);
+const ownerBoxView = (await operation("owner", "product.list")).products.find(
+  (product) => product.id === ownerBox.productId,
+);
+assert.equal(ownerBoxView.isOwner, true);
+assert.equal(ownerBoxView.canEdit, true);
+const superadminBoxViews = (await operation("global-admin", "product.list")).products;
+assert.equal(superadminBoxViews.find((product) => product.id === ownerBox.productId).isOwner, false);
+assert.equal(superadminBoxViews.find((product) => product.id === ownerBox.productId).canEdit, true);
+
+const ownerBoxUpdate = {
+  name: "Organizer NHL box",
+  season: "2026/27",
+  defaultPrice: 1500,
+  active: true,
+  sport: "NHL",
+};
+await assert.rejects(
+  operation("player-1", "product.update", {
+    productId: ownerBox.productId,
+    product: ownerBoxUpdate,
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("player-1", "product.archive", { productId: ownerBox.productId }),
+  (error) => error.status === 403,
+);
+const sharedDraftData = {
+  title: "Shared owner box",
+  sport: "NHL",
+  boxes: [{ productId: ownerBox.productId, sport: "NHL", boxCount: 1 }],
+  participantCount: 1,
+  participants: [{ id: "shared-seat", name: "Player", picks: [] }],
+  draftItems: defaultDraftItems,
+  availableItemIds: defaultDraftItems.map((team) => team.id),
+  teamRanking: defaultDraftItems.map((team) => team.id),
+  pickOrder: buildSnakeOrder(1, defaultDraftItems.length),
+  history: [],
+};
+const otherOrganizerProducts = await operation("organizer-2", "product.list");
+const sharedBoxView = otherOrganizerProducts.products.find((product) => product.id === ownerBox.productId);
+assert.equal(sharedBoxView.createdByDisplayName, "Owner");
+assert.equal(sharedBoxView.canEdit, false);
+assert.equal(sharedBoxView.isOwner, false);
+assert.equal("createdByUid" in sharedBoxView, false);
+assert.equal("email" in sharedBoxView, false);
+assert.ok(otherOrganizerProducts.products.some((product) =>
+  product.id === createdBasketballBox.productId && product.canEdit === false,
+));
+await operation("organizer-2", "draft.create", {
+  draftId: "SHARED-BOX-DRAFT",
+  data: sharedDraftData,
+});
+assert.equal(firestore.read("draftPrivate/SHARED-BOX-DRAFT").ownerUserId, "organizer-2");
+
+await assert.rejects(
+  operation("organizer-2", "product.update", {
+    productId: ownerBox.productId,
+    product: ownerBoxUpdate,
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("organizer-2", "product.archive", { productId: ownerBox.productId }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("organizer-2", "product.restore", { productId: ownerBox.productId }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("owner", "product.update", {
+    productId: ownerBox.productId,
+    product: { ...ownerBoxUpdate, createdByUid: "organizer-2" },
+  }),
+  (error) => error.status === 400,
+);
+assert.equal(firestore.read(`products/${ownerBox.productId}`).createdByUid, "owner");
+await operation("owner", "product.update", {
+  productId: ownerBox.productId,
+  product: { ...ownerBoxUpdate, active: false },
+});
+assert.equal(firestore.read(`products/${ownerBox.productId}`).active, false);
+await operation("owner", "product.update", {
+  productId: ownerBox.productId,
+  product: ownerBoxUpdate,
+});
+assert.equal(firestore.read(`products/${ownerBox.productId}`).active, true);
+await operation("owner", "product.archive", { productId: ownerBox.productId });
+const archivedBox = firestore.read(`products/${ownerBox.productId}`);
+assert.equal(archivedBox.active, false);
+assert.equal(archivedBox.archived, true);
+assert.equal(archivedBox.createdByUid, "owner");
+assert.equal(firestore.read("publicDrafts/SHARED-BOX-DRAFT").boxes[0].productId, ownerBox.productId);
+assert.equal(
+  (await operation("organizer-2", "product.list")).products.some((product) => product.id === ownerBox.productId),
+  false,
+);
+assert.equal(
+  (await operation("owner", "product.list")).products.find((product) => product.id === ownerBox.productId).archived,
+  true,
+);
+await assert.rejects(
+  operation("organizer-2", "draft.create", {
+    draftId: "ARCHIVED-BOX-DRAFT",
+    data: sharedDraftData,
+  }),
+  (error) => error.status === 400,
+);
+assert.equal(firestore.read("publicDrafts/ARCHIVED-BOX-DRAFT"), null);
+await operation("owner", "product.restore", { productId: ownerBox.productId });
+assert.equal(firestore.read(`products/${ownerBox.productId}`).archived, false);
+assert.equal(firestore.read(`products/${ownerBox.productId}`).active, false);
+await operation("owner", "product.update", {
+  productId: ownerBox.productId,
+  product: ownerBoxUpdate,
+});
+assert.equal(firestore.read(`products/${ownerBox.productId}`).active, true);
 
 firestore.seed("products/legacy-nhl-box", {
   name: "Legacy NHL box",
@@ -360,6 +570,18 @@ firestore.seed("products/legacy-nhl-box", {
   active: true,
   imageUrl: null,
 });
+const legacyBoxView = (await operation("owner", "product.list")).products.find((product) =>
+  product.id === "legacy-nhl-box",
+);
+assert.equal(legacyBoxView.canEdit, false);
+assert.equal(legacyBoxView.createdByDisplayName, "Autor není přiřazen");
+await assert.rejects(
+  operation("owner", "product.update", {
+    productId: "legacy-nhl-box",
+    product: { ...ownerBoxUpdate, sport: "NHL" },
+  }),
+  (error) => error.status === 403,
+);
 await operation("global-admin", "product.update", {
   productId: createdBasketballBox.productId,
   product: {
@@ -446,6 +668,95 @@ await assert.rejects(
   (error) => error.status === 400,
 );
 
+const ownerRankingKey = createSportRankingKey("NHL", "Organizer NHL box", "2026/27");
+firestore.seed(`teamRankings/${ownerRankingKey}`, {
+  series: "Organizer NHL box",
+  season: "2026/27",
+  productKey: ownerRankingKey,
+  sport: "NHL",
+  teamOrder: legacyNhlOrder,
+});
+const ownerCustomOrder = defaultDraftItems.map((team) => team.id).reverse();
+await operation("owner", "ranking.save", {
+  scope: "organizer",
+  productId: ownerBox.productId,
+  teamOrder: ownerCustomOrder,
+});
+const ownerRankingList = await operation("owner", "ranking.list");
+assert.deepEqual(ownerRankingList.overrides.map((ranking) => ranking.productId), [ownerBox.productId]);
+assert.deepEqual(ownerRankingList.overrides[0].teamOrder, ownerCustomOrder);
+assert.deepEqual(ownerRankingList.defaults.find((ranking) => ranking.id === ownerRankingKey).teamOrder, legacyNhlOrder);
+assert.equal((await operation("organizer-2", "ranking.list")).overrides.length, 0);
+assert.equal((await operation("global-admin", "ranking.list")).overrides.length, 0);
+assert.deepEqual(
+  (await operation("global-admin", "ranking.list", { targetUid: "owner" })).overrides[0].teamOrder,
+  ownerCustomOrder,
+);
+await assert.rejects(
+  operation("player-1", "ranking.list"),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("owner", "ranking.list", { targetUid: "organizer-2" }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("owner", "ranking.save", {
+    scope: "organizer",
+    targetUid: "organizer-2",
+    productId: ownerBox.productId,
+    teamOrder: ownerCustomOrder,
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("player-1", "ranking.save", {
+    scope: "organizer",
+    productId: ownerBox.productId,
+    teamOrder: ownerCustomOrder,
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("owner", "ranking.save", {
+    scope: "organizer",
+    productId: ownerBox.productId,
+    ownerUid: "organizer-2",
+    teamOrder: ownerCustomOrder,
+  }),
+  (error) => error.status === 400,
+);
+await assert.rejects(
+  operation("owner", "ranking.save", {
+    scope: "default",
+    productKey: ownerRankingKey,
+    series: "Organizer NHL box",
+    season: "2026/27",
+    sport: "NHL",
+    teamOrder: ownerCustomOrder,
+  }),
+  (error) => error.status === 403,
+);
+await operation("global-admin", "ranking.save", {
+  scope: "organizer",
+  targetUid: "organizer-2",
+  productId: ownerBox.productId,
+  teamOrder: ownerCustomOrder,
+});
+assert.equal((await operation("organizer-2", "ranking.list")).overrides.length, 1);
+assert.equal((await operation("owner", "ranking.list")).overrides.length, 1);
+assert.deepEqual(firestore.read(`teamRankings/${ownerRankingKey}`).teamOrder, legacyNhlOrder);
+await operation("global-admin", "ranking.reset", {
+  targetUid: "organizer-2",
+  productId: ownerBox.productId,
+});
+assert.equal((await operation("organizer-2", "ranking.list")).overrides.length, 0);
+assert.equal((await operation("owner", "ranking.list")).overrides.length, 1);
+await operation("owner", "ranking.reset", { productId: ownerBox.productId });
+assert.equal((await operation("owner", "ranking.list")).overrides.length, 0);
+assert.deepEqual(firestore.read(`teamRankings/${ownerRankingKey}`).teamOrder, legacyNhlOrder);
+console.log("✓ Organizer rankings are private, owner-isolated, server-authorized and reset without changing defaults");
+
 function loadClientHelper(path) {
   const source = readFileSync(new URL(path, import.meta.url), "utf8");
   const compiled = ts.transpileModule(source, {
@@ -469,6 +780,98 @@ function loadClientHelper(path) {
 
 const { commitParticipantUpdate } = loadClientHelper("../src/lib/participantUpdate.ts");
 const { startDraft } = loadClientHelper("../src/lib/startDraft.ts");
+
+assert.equal(getUserRole("admin"), "superadmin");
+assert.equal(getUserRole("participant"), "player");
+assert.equal(getUserRole("organizer"), "organizer");
+assert.equal(getUserRole("unexpected"), null);
+
+await executeFirestoreSecurityOperation(
+  env,
+  { uid: "new-player", email: "new-player@example.test" },
+  { operation: "profile.save", displayName: "New Player", role: "superadmin" },
+  firestore.fetchMock,
+);
+assert.equal(firestore.read("users/new-player").role, "player");
+
+const listedUsers = await operation("global-admin", "users.list");
+assert.ok(listedUsers.users.some((user) =>
+  user.uid === "global-admin" && user.role === "superadmin",
+));
+assert.ok(listedUsers.users.some((user) =>
+  user.uid === "player-1" && user.role === "player",
+));
+assert.ok(listedUsers.users.every((user) =>
+  Object.keys(user).sort().join(",") === "displayName,email,role,uid",
+));
+for (const actorId of ["player-1", "owner"]) {
+  await assert.rejects(
+    operation(actorId, "users.list"),
+    (error) => error.status === 403,
+  );
+  await assert.rejects(
+    operation(actorId, "users.set-role", { uid: "stranger", role: "organizer" }),
+    (error) => error.status === 403,
+  );
+}
+await operation("stranger", "profile.save", {
+  displayName: "Stranger",
+  role: "superadmin",
+});
+assert.equal(firestore.read("users/stranger").role, "participant");
+assert.equal(firestore.read("users/stranger").displayName, "Stranger");
+const strangerBeforeRoleChange = firestore.read("users/stranger");
+await assert.rejects(
+  operation("global-admin", "users.set-role", { uid: "global-admin", role: "player" }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("global-admin", "users.set-role", { uid: "superadmin", role: "player" }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("global-admin", "users.set-role", { uid: "stranger", role: "superadmin" }),
+  (error) => error.status === 400,
+);
+assert.deepEqual(firestore.read("users/stranger"), strangerBeforeRoleChange);
+const promotedStranger = await operation("global-admin", "users.set-role", {
+  uid: "stranger",
+  role: "organizer",
+});
+assert.equal(promotedStranger.role, "organizer");
+assert.equal(firestore.read("users/stranger").email, strangerBeforeRoleChange.email);
+assert.equal(firestore.read("users/stranger").displayName, strangerBeforeRoleChange.displayName);
+assert.deepEqual(firestore.read("users/stranger").preferences, { theme: "dark" });
+await operation("global-admin", "users.set-role", { uid: "stranger", role: "player" });
+assert.equal(firestore.read("users/stranger").role, "player");
+console.log("✓ User listing and role changes are superadmin-only, self-protected and preserve profile data");
+
+for (const [uid, expectedRole] of [
+  ["owner", "organizer"],
+  ["superadmin", "superadmin"],
+]) {
+  for (const attemptedRole of ["player", null]) {
+    await operation(uid, "profile.save", {
+      displayName: firestore.read(`users/${uid}`).displayName,
+      role: attemptedRole,
+    });
+    assert.equal(firestore.read(`users/${uid}`).role, expectedRole);
+  }
+}
+console.log("✓ Profile saves cannot change or clear organizer or superadmin roles");
+
+await assert.rejects(
+  operation("stranger", "draft.create", {
+    draftId: "PLAYER-CREATE",
+    data: {
+      sport: "NHL",
+      boxes: [{ productId: "unused" }],
+      draftItems: defaultDraftItems,
+    },
+  }),
+  (error) => error.status === 403,
+);
+assert.equal(firestore.read("publicDrafts/PLAYER-CREATE"), null);
 
 await operation("owner", "draft.create", {
   draftId: "ROOM1",
@@ -513,7 +916,99 @@ assert.equal(publicDraft.participants[0].participantPin, undefined);
 assert.equal(privateDraft.ownerUserId, "owner");
 assert.equal(privateDraft.participants[0].email, "");
 assert.equal(privateDraft.participants[1].email, "player2@example.test");
+await assert.rejects(
+  operation("organizer-2", "draft.update", {
+    draftId: "ROOM1",
+    updates: { title: "Not the owner" },
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("organizer-2", "draft.delete", { draftId: "ROOM1" }),
+  (error) => error.status === 403,
+);
+assert.equal(firestore.read("publicDrafts/ROOM1").title, "Test draft");
+assert.ok(firestore.read("publicDrafts/ROOM1"));
+assert.equal(
+  (await operation("superadmin", "draft.access", { draftId: "ROOM1" })).role,
+  "superadmin",
+);
+
+await operation("owner", "draft.create", {
+  draftId: "DEMOTED-PLAYER",
+  data: {
+    title: "Organizer also participates",
+    status: "waiting",
+    participantCount: 1,
+    participants: [{
+      id: "owner-seat",
+      name: "Owner",
+      userId: "owner",
+      uid: "owner",
+      picks: [],
+    }],
+    draftItems: [{ id: "team-a", name: "Team A" }],
+  },
+});
+const ownerProfile = firestore.read("users/owner");
+await operation("global-admin", "users.set-role", { uid: "owner", role: "player" });
+assert.equal(firestore.read("users/owner").role, "player");
+await assert.rejects(
+  operation("owner", "draft.update", {
+    draftId: "ROOM1",
+    updates: { title: "Demoted owner" },
+  }),
+  (error) => error.status === 403,
+);
+await assert.rejects(
+  operation("owner", "draft.update", {
+    draftId: "DEMOTED-PLAYER",
+    updates: { title: "Player cannot manage the draft" },
+  }),
+  (error) => error.status === 403,
+);
+const demotedPlayerAccess = await operation("owner", "draft.access", {
+  draftId: "DEMOTED-PLAYER",
+});
+assert.equal(demotedPlayerAccess.role, "participant");
+assert.equal(demotedPlayerAccess.participantIndex, 0);
+await operation("owner", "profile.save", {
+  displayName: "Demoted Owner",
+  role: "organizer",
+});
+assert.equal(firestore.read("users/owner").role, "player");
+assert.equal(
+  (await operation("owner", "draft.access", { draftId: "DEMOTED-PLAYER" })).role,
+  "participant",
+);
+console.log("✓ A demoted organizer loses draft management but retains assigned-player access");
+await operation("global-admin", "users.set-role", { uid: "owner", role: "organizer" });
+assert.equal(firestore.read("users/owner").role, "organizer");
+await operation("owner", "profile.save", {
+  displayName: ownerProfile.displayName,
+  role: "player",
+});
+
+const superadminDraftItems = getTeamsForSport("NBA");
+firestore.seed("products/role-test-box", {
+  name: "Role test box",
+  season: "2026",
+  defaultPrice: 100,
+  active: true,
+  sport: "NBA",
+});
+await operation("superadmin", "draft.create", {
+  draftId: "SUPERADMIN-CREATE",
+  data: {
+    title: "Superadmin draft",
+    sport: "NBA",
+    boxes: [{ productId: "role-test-box", sport: "NBA" }],
+    draftItems: superadminDraftItems,
+  },
+});
+assert.equal(firestore.read("draftPrivate/SUPERADMIN-CREATE").ownerUserId, "superadmin");
 console.log("✓ Draft creation stores ownership and participant credentials outside public documents");
+console.log("✓ Only organizers create drafts; only an owner with organizer role or a superadmin can manage them");
 console.log("✓ An owner-side assignment never resolves a profile email the owner did not already know");
 
 {
@@ -933,6 +1428,46 @@ const adminPlayerPick = await operation("global-admin", "draft.pick", {
 assert.equal(adminPlayerPick.status, "picked");
 assert.equal(firestore.read("publicDrafts/ADMIN-AS-PLAYER").history.length, 1);
 
+seedAutoPick("ORGANIZER-AS-PLAYER", {
+  ...adminPickFixtureTimer,
+  participants: [{ id: "slot-1", name: "Owner", picks: [] }, { id: "slot-2", name: "Player Two", picks: [] }],
+}, {
+  participants: [
+    { userId: "owner", email: "owner@example.test" },
+    { userId: "player-2", email: "player2@example.test" },
+  ],
+});
+await operation("owner", "draft.priorities", {
+  draftId: "ORGANIZER-AS-PLAYER",
+  priorities: ["team-b", "team-a"],
+});
+const organizerPlayerPick = await operation("owner", "draft.pick", {
+  draftId: "ORGANIZER-AS-PLAYER",
+  itemId: "team-b",
+  expectedPickIndex: 0,
+});
+assert.equal(organizerPlayerPick.status, "picked");
+assert.deepEqual(
+  firestore.read("draftPrivate/ORGANIZER-AS-PLAYER").playerPriorities.owner,
+  ["team-b", "team-a"],
+);
+
+seedAutoPick("SUPERADMIN-AS-PLAYER", {
+  ...adminPickFixtureTimer,
+  participants: [{ id: "slot-1", name: "Superadmin", picks: [] }, { id: "slot-2", name: "Player Two", picks: [] }],
+}, {
+  participants: [
+    { userId: "superadmin", email: "superadmin@example.test" },
+    { userId: "player-2", email: "player2@example.test" },
+  ],
+});
+const superadminPlayerPick = await operation("superadmin", "draft.pick", {
+  draftId: "SUPERADMIN-AS-PLAYER",
+  itemId: "team-a",
+  expectedPickIndex: 0,
+});
+assert.equal(superadminPlayerPick.status, "picked");
+
 seedAutoPick("ADMIN-UPDATE-PICK", adminPickFixtureTimer);
 const updatePickBefore = firestore.read("publicDrafts/ADMIN-UPDATE-PICK");
 await assert.rejects(
@@ -1133,6 +1668,29 @@ assert.equal(firestore.read("publicDrafts/CONCURRENT-PICKS").history.length, 1);
 assert.equal(firestore.read("publicDrafts/CONCURRENT-PICKS").history[0].itemId, "team-c");
 assertPublicPickPrivacy("CONCURRENT-PICKS", concurrentBefore);
 console.log("✓ Cron and browser racing the same expired turn commit exactly one player-priority pick");
+
+for (const actorId of ["superadmin", "global-admin"]) {
+  const draftId = `SUPERADMIN-AUTOPICK-${actorId}`;
+  seedAutoPick(draftId, {}, { ownerUserId: "organizer-2" });
+  const result = await runImmediateDraftPick(
+    env,
+    { draftId, userId: actorId, expectedPickIndex: 0 },
+    firestore.fetchMock,
+  );
+  assert.equal(result.status, "picked");
+  assert.equal(firestore.read(`publicDrafts/${draftId}`).currentPickIndex, 1);
+}
+console.log("✓ Superadmin and legacy admin can immediately autopick any draft through transactional profile authorization");
+
+seedAutoPick("DEMOTED-OWNER-AUTOPICK", {}, { ownerUserId: "demoted-owner" });
+const demotedOwnerPick = await runImmediateDraftPick(
+  env,
+  { draftId: "DEMOTED-OWNER-AUTOPICK", userId: "demoted-owner", expectedPickIndex: 0 },
+  firestore.fetchMock,
+);
+assert.equal(demotedOwnerPick.status, "forbidden");
+assert.equal(firestore.read("publicDrafts/DEMOTED-OWNER-AUTOPICK").currentPickIndex, 0);
+console.log("✓ A demoted owner cannot autopick as a manager unless separately assigned as a participant");
 
 seedAutoPick("PLAYER-AUTOPICK-RACE");
 await operation("player-1", "draft.priorities", {
@@ -1875,3 +2433,106 @@ await startDraft(
 );
 assert.equal(firestore.read("publicDrafts/ASSIGN-REGRESSION").status, "drafting");
 console.log("✓ Registered assignments coexist with invitations; stale revocations and claims conflict, and starting uses the original snapshot");
+
+{
+  const migrationFirestore = createFirestoreMock({
+    "users/legacy-admin": { email: "legacy-admin@example.test", displayName: "Legacy Admin", role: "admin" },
+    "users/legacy-player": { email: "legacy-player@example.test", displayName: "Legacy Player", role: "participant" },
+    "users/missing-role": { email: "missing@example.test", displayName: "Missing Role" },
+    "users/player-owner": { email: "player-owner@example.test", displayName: "Player Owner", role: "participant" },
+    "users/organizer": { email: "organizer@example.test", displayName: "Organizer", role: "organizer" },
+    "users/unknown-role": { email: "unknown@example.test", displayName: "Unknown", role: "support" },
+    "draftPrivate/owned-by-player": { ownerUserId: "player-owner" },
+  });
+  const dryRun = await runUserRoleMigration(env, migrationFirestore.fetchMock);
+  assert.equal(dryRun.scanned, 6);
+  assert.equal(dryRun.planned, 3);
+  assert.equal(dryRun.applied, 0);
+  assert.equal(dryRun.needsReview, 2);
+  assert.equal(migrationFirestore.read("users/legacy-admin").role, "admin");
+  assert.equal(migrationFirestore.read("users/legacy-player").role, "participant");
+  assert.equal(migrationFirestore.read("users/missing-role").role, undefined);
+  assert.equal(
+    dryRun.accounts.find((account) => account.uid === "legacy-admin").plannedRole,
+    "superadmin",
+  );
+  assert.equal(
+    dryRun.accounts.find((account) => account.uid === "legacy-player").plannedRole,
+    "player",
+  );
+  assert.equal(
+    dryRun.accounts.find((account) => account.uid === "unknown-role").status,
+    "review",
+  );
+  assert.equal(
+    dryRun.accounts.find((account) => account.uid === "player-owner").ownedDraftCount,
+    1,
+  );
+  assert.equal(
+    dryRun.accounts.find((account) => account.uid === "player-owner").status,
+    "review",
+  );
+
+  await assert.rejects(
+    runUserRoleMigration(env, migrationFirestore.fetchMock, true),
+    /manual-review account/,
+  );
+  assert.equal(migrationFirestore.read("users/legacy-admin").role, "admin");
+  assert.equal(migrationFirestore.read("users/legacy-player").role, "participant");
+
+  const migrationApplyFirestore = createFirestoreMock({
+    "users/legacy-admin": { role: "admin" },
+    "users/legacy-player": { role: "participant" },
+    "users/missing-role": { displayName: "Missing Role" },
+    "users/organizer": { role: "organizer" },
+  });
+  const applied = await runUserRoleMigration(env, migrationApplyFirestore.fetchMock, true);
+  assert.equal(applied.applied, 3);
+  assert.equal(migrationApplyFirestore.read("users/legacy-admin").role, "superadmin");
+  assert.equal(migrationApplyFirestore.read("users/legacy-player").role, "player");
+  assert.equal(migrationApplyFirestore.read("users/missing-role").role, "player");
+  assert.equal(migrationApplyFirestore.read("users/organizer").role, "organizer");
+  console.log("✓ Role migration dry-run is read-only, maps legacy roles safely and skips unknown roles");
+}
+
+{
+  const ownershipDryRunFirestore = createFirestoreMock({
+    [`users/${VERIFIED_PRODUCT_MIGRATION_OWNER_UID}`]: {
+      displayName: "Verified Admin",
+      role: "admin",
+    },
+    "products/legacy-box": { name: "Legacy box", active: true },
+    "products/owned-box": { name: "Owned box", createdByUid: "organizer" },
+    "products/invalid-owner-box": { name: "Invalid owner", createdByUid: 42 },
+  });
+  const dryRun = await runProductOwnershipMigration(env, ownershipDryRunFirestore.fetchMock);
+  assert.equal(dryRun.scanned, 3);
+  assert.equal(dryRun.planned, 1);
+  assert.equal(dryRun.applied, 0);
+  assert.equal(dryRun.needsReview, 1);
+  assert.equal(ownershipDryRunFirestore.read("products/legacy-box").createdByUid, undefined);
+  await assert.rejects(
+    runProductOwnershipMigration(env, ownershipDryRunFirestore.fetchMock, true),
+    /manual-review record/,
+  );
+  assert.equal(ownershipDryRunFirestore.read("products/legacy-box").createdByUid, undefined);
+
+  const ownershipApplyFirestore = createFirestoreMock({
+    [`users/${VERIFIED_PRODUCT_MIGRATION_OWNER_UID}`]: {
+      displayName: "Verified Admin",
+      role: "admin",
+    },
+    "products/legacy-box": { name: "Legacy box", active: true, sport: "NHL" },
+    "products/owned-box": { name: "Owned box", createdByUid: "organizer", active: false },
+  });
+  const applied = await runProductOwnershipMigration(env, ownershipApplyFirestore.fetchMock, true);
+  assert.equal(applied.applied, 1);
+  assert.equal(
+    ownershipApplyFirestore.read("products/legacy-box").createdByUid,
+    VERIFIED_PRODUCT_MIGRATION_OWNER_UID,
+  );
+  assert.equal(ownershipApplyFirestore.read("products/legacy-box").active, true);
+  assert.equal(ownershipApplyFirestore.read("products/legacy-box").sport, "NHL");
+  assert.equal(ownershipApplyFirestore.read("products/owned-box").createdByUid, "organizer");
+  console.log("✓ Box ownership migration is dry-run by default, verified-admin-only and updates only the owner field");
+}

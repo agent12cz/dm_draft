@@ -93,7 +93,7 @@ function DraftLobbyContent() {
 
 export default function DraftLobbyPage() {
   return (
-    <AuthGuard>
+    <AuthGuard requiredRole="draft-manager">
       <Suspense fallback={<div className="min-h-screen" />}>
         <DraftLobbyContent />
       </Suspense>

@@ -8,7 +8,7 @@ import { useAuth } from "@/components/AuthProvider";
 
 export function Navbar({ helpOpensInNewTab = false }: { helpOpensInNewTab?: boolean } = {}) {
   const router = useRouter();
-  const { user, profile, loading, isAdmin, signOut } = useAuth();
+  const { user, profile, loading, canManageDrafts, isSuperadmin, signOut } = useAuth();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
 
@@ -46,8 +46,11 @@ export function Navbar({ helpOpensInNewTab = false }: { helpOpensInNewTab?: bool
           </div>
         </Link>
 
-        {!loading && user && isAdmin ? (
-          <nav aria-label="Správa draftů" className="hidden items-center gap-6 text-sm text-slate-400 md:flex">
+        {!loading && user && canManageDrafts ? (
+          <nav
+            aria-label="Správa draftů"
+            className="flex w-full flex-wrap items-center gap-x-4 gap-y-2 text-sm text-slate-400 md:w-auto md:flex-nowrap md:gap-6"
+          >
             <Link href="/" className="transition hover:text-white">
               Přehled
             </Link>
@@ -63,6 +66,13 @@ export function Navbar({ helpOpensInNewTab = false }: { helpOpensInNewTab?: bool
             <Link href="/rankings" className="transition hover:text-white">
               Žebříčky
             </Link>
+            {isSuperadmin ? (
+              <>
+                <Link href="/users" className="transition hover:text-white">
+                  Uživatelé
+                </Link>
+              </>
+            ) : null}
           </nav>
         ) : null}
         <NavbarAccountMenu

@@ -44,6 +44,10 @@ try {
     });
     await setDoc(doc(db, "products", "product"), { name: "Product" });
     await setDoc(doc(db, "teamRankings", "ranking"), { teamOrder: ["team-a"] });
+    await setDoc(doc(db, "organizerRankings", "private-ranking"), {
+      ownerUid: "owner",
+      teamOrder: ["team-a"],
+    });
     await setDoc(doc(db, "drafts", "legacy"), { ownerUserId: "private-owner" });
     await setDoc(doc(db, "draftPrivate", "room"), {
       ownerUserId: "private-owner",
@@ -56,7 +60,12 @@ try {
     await setDoc(doc(db, "users", "player-1"), { role: "participant" });
     await setDoc(doc(db, "users", "player-2"), { role: "participant" });
     await setDoc(doc(db, "users", "owner"), { email: "private@example.test" });
-    await setDoc(doc(db, "users", "private-owner"), { userId: "private-owner", displayName: "Dan", email: "registered@example.test" });
+    await setDoc(doc(db, "users", "private-owner"), {
+      userId: "private-owner",
+      displayName: "Dan",
+      email: "registered@example.test",
+      role: "organizer",
+    });
   });
 
   const anonymousDb = environment.unauthenticatedContext().firestore();
@@ -64,6 +73,8 @@ try {
   await assertSucceeds(getDocs(collection(anonymousDb, "publicDrafts")));
   await assertSucceeds(getDoc(doc(anonymousDb, "products", "product")));
   await assertSucceeds(getDoc(doc(anonymousDb, "teamRankings", "ranking")));
+  await assertFails(getDoc(doc(anonymousDb, "organizerRankings", "private-ranking")));
+  await assertFails(getDocs(collection(anonymousDb, "organizerRankings")));
   await assertSucceeds(getDoc(doc(anonymousDb, "publicDrafts", "room", "messages", "message")));
   await assertFails(getDoc(doc(anonymousDb, "publicDrafts", "deleted", "messages", "orphan")));
   await assertFails(getDoc(doc(anonymousDb, "drafts", "legacy")));
@@ -78,6 +89,7 @@ try {
     doc(ownerDb, "publicDrafts", "room", "messages", "message"),
     doc(ownerDb, "products", "product"),
     doc(ownerDb, "teamRankings", "ranking"),
+    doc(ownerDb, "organizerRankings", "private-ranking"),
     doc(ownerDb, "draftPrivate", "room"),
     doc(ownerDb, "users", "owner"),
   ]) {

@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Navbar } from "@/components/Navbar";
 import { PageContainer } from "@/components/PageContainer";
 import { Card } from "@/components/Card";
 import { TeamLogo } from "@/components/TeamLogo";
+import { useAuth } from "@/components/AuthProvider";
 import { getFirebaseClient } from "@/lib/firebase";
 import { callFirestoreWorker } from "@/lib/firestoreWorker";
 import type { DraftItem } from "@/lib/snakeDraft";
@@ -30,10 +31,23 @@ type Product = {
   sport: ProductSport;
 };
 
+type RankingOwner = {
+  uid: string;
+  displayName: string;
+  email: string;
+  role: string;
+};
+
 function RankingsPageContent() {
+  const { isSuperadmin, profile } = useAuth();
   const [selectedSport, setSelectedSport] = useState<ProductSport>("NHL");
+  const [selectedOwnerUid, setSelectedOwnerUid] = useState("default");
+  const activeOwnerUid = isSuperadmin ? selectedOwnerUid : profile?.uid ?? "";
+  const [organizers, setOrganizers] = useState<RankingOwner[]>([]);
   const [rankings, setRankings] = useState<TeamRankingRecord[]>([]);
+  const [defaultRankings, setDefaultRankings] = useState<TeamRankingRecord[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [editingProductId, setEditingProductId] = useState<string | null>(null);
   const [currentTeamOrder, setCurrentTeamOrder] = useState<string[]>(() =>
     getTeamsForSport("NHL").map((item) => item.id),
   );
@@ -53,12 +67,10 @@ function RankingsPageContent() {
   // Drag & drop state
   const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const loadSequenceRef = useRef(0);
 
-  useEffect(() => {
-    void loadData();
-  }, []);
-
-  async function loadData() {
+  const loadData = useCallback(async () => {
+    const requestId = ++loadSequenceRef.current;
     setIsLoading(true);
     setError(null);
 
@@ -67,6 +79,7 @@ function RankingsPageContent() {
 
       // Load products
       const productsSnapshot = await firestoreApi.getDocs(firestoreApi.collection(db, "products"));
+      if (requestId !== loadSequenceRef.current) return;
       const loadedProducts = productsSnapshot.docs
         .map((doc) => {
           const data = doc.data();
@@ -81,25 +94,30 @@ function RankingsPageContent() {
         .filter((product): product is Product => product !== null);
       setProducts(loadedProducts);
 
-      // Load rankings
-      const rankingsSnapshot = await firestoreApi.getDocs(firestoreApi.collection(db, "teamRankings"));
-      const loadedRankings = rankingsSnapshot.docs
-        .map((doc) => {
-          const data = doc.data();
-          const sport = getProductSport(data.sport);
-          if (!sport) return null;
-          const sportTeams = getTeamsForSport(sport);
-          return {
-            id: doc.id,
-            series: (data.series as string) || "",
-            season: (data.season as string) || "",
-            productKey: (data.productKey as string) || doc.id,
-            sport,
-            teamOrder: ensureAllTeamsInOrder(data.teamOrder as string[], sportTeams),
-            createdAt: data.createdAt,
-            updatedAt: data.updatedAt,
-          } as TeamRankingRecord;
-        })
+      const ownerRequest = activeOwnerUid === "default"
+        ? {}
+        : isSuperadmin ? { targetUid: activeOwnerUid } : {};
+      const rankingData = await callFirestoreWorker<{
+        defaults: TeamRankingRecord[];
+        overrides: Array<TeamRankingRecord & { productId: string }>;
+      }>("ranking.list", ownerRequest);
+      if (requestId !== loadSequenceRef.current) return;
+      const normalizeRanking = (ranking: TeamRankingRecord): TeamRankingRecord | null => {
+        const sport = getProductSport(ranking.sport);
+        if (!sport) return null;
+        return {
+          ...ranking,
+          sport,
+          teamOrder: ensureAllTeamsInOrder(ranking.teamOrder, getTeamsForSport(sport)),
+        };
+      };
+      const loadedDefaults = rankingData.defaults
+        .map(normalizeRanking)
+        .filter((ranking): ranking is TeamRankingRecord => ranking !== null);
+      const loadedRankings = (activeOwnerUid === "default"
+        ? loadedDefaults
+        : rankingData.overrides)
+        .map(normalizeRanking)
         .filter((ranking): ranking is TeamRankingRecord => ranking !== null);
 
       // Sort alphabetically by series and season
@@ -110,13 +128,28 @@ function RankingsPageContent() {
       });
 
       setRankings(loadedRankings);
+      setDefaultRankings(loadedDefaults);
+      if (isSuperadmin) {
+        const result = await callFirestoreWorker<{ users: RankingOwner[] }>("users.list");
+        if (requestId !== loadSequenceRef.current) return;
+        setOrganizers(result.users.filter((managedUser) => managedUser.role === "organizer"));
+      }
     } catch (loadError) {
+      if (requestId !== loadSequenceRef.current) return;
       console.error(loadError);
       setError("Nepodařilo se načíst žebříčky a produkty z Firestore.");
     } finally {
-      setIsLoading(false);
+      if (requestId === loadSequenceRef.current) setIsLoading(false);
     }
-  }
+  }, [activeOwnerUid, isSuperadmin]);
+
+  useEffect(() => {
+    const timeoutId = window.setTimeout(() => void loadData(), 0);
+    return () => {
+      window.clearTimeout(timeoutId);
+      loadSequenceRef.current += 1;
+    };
+  }, [loadData]);
 
   const currentProductKey = useMemo(
     () => createSportRankingKey(selectedSport, seriesInput, seasonInput),
@@ -144,18 +177,23 @@ function RankingsPageContent() {
   const sportProductsWithRankingStatus = useMemo(() => {
     return sportProducts.map((product) => {
       const key = createSportRankingKey(selectedSport, product.name, product.season);
-      const existingRanking = sportRankings.find((ranking) => ranking.id === key);
+      const defaultRanking = defaultRankings.find((ranking) => ranking.id === key);
+      const existingRanking = activeOwnerUid === "default"
+        ? defaultRanking ?? null
+        : sportRankings.find((ranking) => ranking.productId === product.id) ?? null;
       return {
         product,
         key,
+        defaultRanking: defaultRanking ?? null,
         hasRanking: Boolean(existingRanking),
         ranking: existingRanking ?? null,
       };
     });
-  }, [sportProducts, sportRankings, selectedSport]);
+  }, [activeOwnerUid, defaultRankings, sportProducts, sportRankings, selectedSport]);
 
   function handleStartCreateNew(prefillSeries = "", prefillSeason = "") {
     setEditingId(null);
+    setEditingProductId(null);
     setSeriesInput(prefillSeries);
     setSeasonInput(prefillSeason);
     setCurrentTeamOrder(allTeams.map((item) => item.id));
@@ -167,9 +205,31 @@ function RankingsPageContent() {
 
   function handleStartEdit(ranking: TeamRankingRecord) {
     setEditingId(ranking.id);
+    setEditingProductId(ranking.productId ?? null);
     setSeriesInput(ranking.series);
     setSeasonInput(ranking.season);
     setCurrentTeamOrder(ensureAllTeamsInOrder(ranking.teamOrder, allTeams));
+    setCopySourceId("");
+    setError(null);
+    setSuccessMessage(null);
+    setIsEditing(true);
+  }
+
+  function handleStartProductEdit(product: Product, ranking: TeamRankingRecord | null) {
+    setEditingId(ranking?.id ?? null);
+    setEditingProductId(product.id);
+    setSeriesInput(product.name);
+    setSeasonInput(product.season);
+    setCurrentTeamOrder(
+      ensureAllTeamsInOrder(
+        ranking?.teamOrder ?? defaultRankings.find((item) => item.id === createSportRankingKey(
+          product.sport,
+          product.name,
+          product.season,
+        ))?.teamOrder,
+        getTeamsForSport(product.sport),
+      ),
+    );
     setCopySourceId("");
     setError(null);
     setSuccessMessage(null);
@@ -222,19 +282,33 @@ function RankingsPageContent() {
   }
 
   async function handleSaveRanking() {
-    const cleanSeries = seriesInput.trim();
-    const cleanSeason = seasonInput.trim();
+    const selectedProduct = editingProductId
+      ? products.find((product) => product.id === editingProductId)
+      : undefined;
+    const isOrganizerRanking = activeOwnerUid !== "default";
+    const cleanSeries = (selectedProduct?.name ?? seriesInput).trim();
+    const cleanSeason = (selectedProduct?.season ?? seasonInput).trim();
 
     if (!cleanSeries || !cleanSeason) {
       setError("Vyplňte prosím název série a ročník produktu.");
       return;
     }
+    if (isOrganizerRanking && !selectedProduct) {
+      setError("Vyberte existující box pro vytvoření individuálního žebříčku.");
+      return;
+    }
 
-    const rankingKey = createSportRankingKey(selectedSport, cleanSeries, cleanSeason);
-    const finalOrder = ensureAllTeamsInOrder(currentTeamOrder, allTeams);
-    const conflictingRanking = sportRankings.find((ranking) => ranking.id === rankingKey);
+    const rankingSport = selectedProduct?.sport ?? selectedSport;
+    const rankingTeams = getTeamsForSport(rankingSport);
+    const rankingKey = createSportRankingKey(rankingSport, cleanSeries, cleanSeason);
+    const finalOrder = ensureAllTeamsInOrder(currentTeamOrder, rankingTeams);
+    const conflictingRanking = sportRankings.find((ranking) =>
+      isOrganizerRanking
+        ? ranking.productId === selectedProduct?.id
+        : ranking.id === rankingKey,
+    );
     if (conflictingRanking && editingId !== conflictingRanking.id) {
-      setError("Žebříček pro tento sport, sérii a sezónu už existuje. Otevřete jej přes Upravit.");
+      setError("Žebříček pro tento box už existuje. Otevřete jej přes Upravit.");
       return;
     }
 
@@ -243,17 +317,28 @@ function RankingsPageContent() {
     setSuccessMessage(null);
 
     try {
-      await callFirestoreWorker("ranking.save", {
-        productKey: rankingKey,
-        rankingId: editingId === rankingKey ? editingId : undefined,
-        sport: selectedSport,
-        series: cleanSeries,
-        season: cleanSeason,
-        teamOrder: finalOrder,
-      });
+      if (isOrganizerRanking && selectedProduct) {
+        await callFirestoreWorker("ranking.save", {
+          scope: "organizer",
+          ...(isSuperadmin ? { targetUid: activeOwnerUid } : {}),
+          productId: selectedProduct.id,
+          teamOrder: finalOrder,
+        });
+      } else {
+        await callFirestoreWorker("ranking.save", {
+          scope: "default",
+          productKey: rankingKey,
+          rankingId: editingId === rankingKey ? editingId : undefined,
+          sport: rankingSport,
+          series: cleanSeries,
+          season: cleanSeason,
+          teamOrder: finalOrder,
+        });
+      }
 
-      setSuccessMessage(`Žebříček ${selectedSport} pro „${cleanSeries} ${cleanSeason}“ byl úspěšně uložen.`);
+      setSuccessMessage(`Žebříček ${rankingSport} pro „${cleanSeries} ${cleanSeason}“ byl úspěšně uložen.`);
       setIsEditing(false);
+      setEditingProductId(null);
       await loadData();
     } catch (saveError) {
       console.error(saveError);
@@ -278,6 +363,23 @@ function RankingsPageContent() {
     }
   }
 
+  async function handleResetRanking(product: Product) {
+    if (!window.confirm(
+      `Obnovit vlastní pořadí boxu „${product.name} ${product.season}“ podle aktuálního výchozího žebříčku?`,
+    )) return;
+
+    try {
+      await callFirestoreWorker("ranking.reset", {
+        productId: product.id,
+        ...(isSuperadmin ? { targetUid: activeOwnerUid } : {}),
+      });
+      setSuccessMessage(`Vlastní pořadí boxu „${product.name} ${product.season}“ bylo odstraněno.`);
+      await loadData();
+    } catch (resetError) {
+      console.error(resetError);
+      setError("Nepodařilo se obnovit výchozí žebříček.");
+    }
+  }
   return (
     <div className="min-h-screen text-slate-100">
       <Navbar />
@@ -299,6 +401,39 @@ function RankingsPageContent() {
               <p className="mt-1 text-sm text-slate-400">
                 Každá série a ročník boxu má vlastní pořadí atraktivity týmů.
               </p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                {isSuperadmin ? (
+                  <label className="flex flex-wrap items-center gap-2 text-xs font-semibold text-slate-400">
+                    Zobrazený žebříček
+                    <select
+                      value={selectedOwnerUid}
+                      onChange={(event) => {
+                        setIsEditing(false);
+                        setEditingId(null);
+                        setEditingProductId(null);
+                        setSelectedOwnerUid(event.target.value);
+                      }}
+                      className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none focus:border-[#18C964]"
+                    >
+                      <option value="default">Výchozí (superadmin)</option>
+                      {organizers.map((organizer) => (
+                        <option key={organizer.uid} value={organizer.uid}>
+                          {organizer.displayName || organizer.email}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : (
+                  <span className="rounded-full border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-xs font-bold text-blue-200">
+                    Váš individuální žebříček · výchozí pořadí se použije jako fallback
+                  </span>
+                )}
+                {activeOwnerUid !== "default" && (
+                  <span className="rounded-full border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-xs font-bold text-blue-200">
+                    {isSuperadmin ? "Individuální žebříček organizátora" : "Vaše individuální pořadí"}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
@@ -308,7 +443,7 @@ function RankingsPageContent() {
               >
                 📦 Spravovat boxy
               </Link>
-              {!isEditing && (
+              {!isEditing && activeOwnerUid === "default" && (
                 <button
                   type="button"
                   onClick={() => handleStartCreateNew()}
@@ -410,10 +545,11 @@ function RankingsPageContent() {
                     type="text"
                     value={seriesInput}
                     onChange={(e) => setSeriesInput(e.target.value)}
+                    readOnly={activeOwnerUid !== "default"}
                     placeholder="např. Series One, Ultimate, O-Pee-Chee..."
                     className="mt-1.5 w-full rounded-xl border border-slate-800 bg-slate-950/80 px-3.5 py-2 text-sm text-white placeholder-slate-600 outline-none transition focus:border-[#18C964]"
                   />
-                  {sportProducts.length > 0 && (
+                  {activeOwnerUid === "default" && sportProducts.length > 0 && (
                     <div className="mt-1.5 flex flex-wrap gap-1 text-[11px] text-slate-500">
                       <span>Rychlý výběr:</span>
                       {sportProducts.slice(0, 4).map((p) => (
@@ -441,6 +577,7 @@ function RankingsPageContent() {
                     type="text"
                     value={seasonInput}
                     onChange={(e) => setSeasonInput(e.target.value)}
+                    readOnly={activeOwnerUid !== "default"}
                     placeholder="např. 2026/27, 2025/26..."
                     className="mt-1.5 w-full rounded-xl border border-slate-800 bg-slate-950/80 px-3.5 py-2 text-sm text-white placeholder-slate-600 outline-none transition focus:border-[#18C964]"
                   />
@@ -668,34 +805,48 @@ function RankingsPageContent() {
               </div>
 
               <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {sportProductsWithRankingStatus.map(({ product, hasRanking, ranking }) => (
+                {sportProductsWithRankingStatus.map(({ product, defaultRanking, hasRanking, ranking }) => (
                   <div
                     key={product.id}
-                    className="flex items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/60 p-3.5"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/60 p-3.5"
                   >
                     <div className="min-w-0">
                       <p className="truncate text-sm font-bold text-white">{product.name}</p>
                       <p className="text-xs text-slate-400">{product.season}</p>
+                      {activeOwnerUid !== "default" && (
+                        <p className={`mt-1 text-[11px] font-semibold ${hasRanking ? "text-blue-300" : "text-slate-500"}`}>
+                          {hasRanking
+                            ? "Vlastní pořadí organizátora"
+                            : defaultRanking
+                              ? "Používá aktuální výchozí pořadí"
+                              : "Používá dosavadní výchozí pořadí týmů"}
+                        </p>
+                      )}
                     </div>
-
-                    {hasRanking && ranking ? (
+                    <div className="flex shrink-0 items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => handleStartEdit(ranking)}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-950/40 px-3 py-1.5 text-xs font-bold text-[#8ef0b5] transition hover:bg-emerald-900/50"
+                        onClick={() => handleStartProductEdit(product, ranking)}
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                          hasRanking
+                            ? "border-emerald-500/30 bg-emerald-950/40 text-[#8ef0b5] hover:bg-emerald-900/50"
+                            : "border-amber-500/30 bg-amber-950/40 text-amber-300 hover:bg-amber-900/50"
+                        }`}
                       >
-                        <span>✓ Nastaven</span>
-                        <span className="text-[10px] text-slate-400">Upravit</span>
+                        {activeOwnerUid === "default"
+                          ? hasRanking ? "✓ Upravit" : "+ Vytvořit"
+                          : hasRanking ? "Upravit vlastní" : "Vytvořit vlastní"}
                       </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleStartCreateNew(product.name, product.season)}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-950/40 px-3 py-1.5 text-xs font-bold text-amber-300 transition hover:bg-amber-900/50"
-                      >
-                        <span>+ Vytvořit</span>
-                      </button>
-                    )}
+                      {activeOwnerUid !== "default" && hasRanking && (
+                        <button
+                          type="button"
+                          onClick={() => void handleResetRanking(product)}
+                          className="rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800"
+                        >
+                          Obnovit výchozí
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -707,7 +858,11 @@ function RankingsPageContent() {
             <div id="rankings-panel" role="tabpanel" aria-labelledby={`rankings-tab-${selectedSport.toLowerCase()}`} className="space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-lg font-bold text-white">Uložené žebříčky {selectedSport} ({sportRankings.length})</h3>
-                <span className="text-xs text-slate-500">Uloženo v kolekci teamRankings</span>
+                <span className="text-xs text-slate-500">
+                  {activeOwnerUid === "default"
+                    ? "Výchozí žebříčky superadmina"
+                    : "Individuální žebříčky tohoto organizátora"}
+                </span>
               </div>
 
               {isLoading ? (
@@ -721,15 +876,19 @@ function RankingsPageContent() {
 </p>
                   <h4 className="mt-3 text-lg font-bold text-white">Zatím není vytvořen žádný žebříček</h4>
                   <p className="mt-1 text-sm text-slate-400">
-                    Vytvořte první žebříček atraktivity pro libovolný ročník a sérii boxu.
+                    {activeOwnerUid === "default"
+                      ? "Vytvořte první výchozí žebříček atraktivity pro libovolný ročník a sérii boxu."
+                      : "Zatím používáte výchozí pořadí. Vlastní žebříček nastavíte u konkrétního boxu výše."}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => handleStartCreateNew()}
-                    className="mt-5 rounded-2xl bg-[#18C964] px-5 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-[#13b15a]"
-                  >
-                    + Vytvořit první žebříček
-                  </button>
+                  {activeOwnerUid === "default" && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartCreateNew()}
+                      className="mt-5 rounded-2xl bg-[#18C964] px-5 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-[#13b15a]"
+                    >
+                      + Vytvořit první žebříček
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -757,6 +916,11 @@ function RankingsPageContent() {
                           <h4 className="mt-2 text-lg font-black text-white">
                             {ranking.series}
                           </h4>
+                          {activeOwnerUid !== "default" && (
+                            <span className="mt-1 inline-flex rounded-full border border-blue-500/30 bg-blue-500/10 px-2.5 py-0.5 text-[10px] font-bold text-blue-200">
+                              Individuální
+                            </span>
+                          )}
 
                           {/* Top 5 teams preview */}
                           <div className="mt-3 space-y-1.5 border-t border-slate-800/80 pt-3">
@@ -781,26 +945,41 @@ function RankingsPageContent() {
 
                         {/* Card actions */}
                         <div className="mt-5 flex items-center justify-between border-t border-slate-800/70 pt-4">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleStartCreateNew(ranking.series, "");
-                              setCurrentTeamOrder(ranking.teamOrder);
-                            }}
-                            className="text-xs font-semibold text-slate-400 transition hover:text-white"
-                            title="Vytvořit nový ročník se stejným pořadím"
-                          >
-                            📋 Kopírovat
-                          </button>
-
-                          <div className="flex items-center gap-2">
+                          {activeOwnerUid === "default" && (
                             <button
                               type="button"
-                              onClick={() => void handleDeleteRanking(ranking)}
-                              className="rounded-xl border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/20"
+                              onClick={() => {
+                                handleStartCreateNew(ranking.series, "");
+                                setCurrentTeamOrder(ranking.teamOrder);
+                              }}
+                              className="text-xs font-semibold text-slate-400 transition hover:text-white"
+                              title="Vytvořit nový ročník se stejným pořadím"
                             >
-                              Smazat
+                              📋 Kopírovat
                             </button>
+                          )}
+
+                          <div className="flex items-center gap-2">
+                            {activeOwnerUid === "default" ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteRanking(ranking)}
+                                className="rounded-xl border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs font-semibold text-red-300 transition hover:bg-red-500/20"
+                              >
+                                Smazat
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const product = products.find((item) => item.id === ranking.productId);
+                                  if (product) void handleResetRanking(product);
+                                }}
+                                className="rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800"
+                              >
+                                Obnovit výchozí
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleStartEdit(ranking)}
@@ -825,7 +1004,7 @@ function RankingsPageContent() {
 
 export default function RankingsPage() {
   return (
-    <AuthGuard>
+    <AuthGuard requiredRole="draft-manager">
       <RankingsPageContent />
     </AuthGuard>
   );

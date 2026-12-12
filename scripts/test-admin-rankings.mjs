@@ -8,6 +8,12 @@ import * as sportsTeams from "../src/lib/sportsTeams.ts";
 import * as snakeDraft from "../src/lib/snakeDraft.ts";
 
 const source = readFileSync(new URL("../src/app/rankings/page.tsx", import.meta.url), "utf8");
+const productsPageSource = readFileSync(new URL("../src/app/products/page.tsx", import.meta.url), "utf8");
+const usersPageSource = readFileSync(new URL("../src/app/users/page.tsx", import.meta.url), "utf8");
+assert.match(source, /<AuthGuard requiredRole="draft-manager">/);
+assert.match(productsPageSource, /<AuthGuard requiredRole="draft-manager">/);
+assert.match(usersPageSource, /<AuthGuard>/);
+console.log("✓ Direct page access is limited to the required roles");
 const compiled = ts.transpileModule(`${source}\nexport { RankingsPageContent as TestContent };`, {
   compilerOptions: {
     module: ts.ModuleKind.CommonJS,
@@ -29,7 +35,11 @@ runInNewContext(compiled, {
     if (name === "react") {
       return {
         useEffect: () => {},
+        useCallback: (callback) => callback,
         useMemo: (callback) => callback(),
+        useRef(initial) {
+          return { current: initial };
+        },
         useState(initial) {
           const index = stateIndex++;
           if (!(index in state)) state[index] = typeof initial === "function" ? initial() : initial;
@@ -38,6 +48,9 @@ runInNewContext(compiled, {
           }];
         },
       };
+    }
+    if (name === "@/components/AuthProvider") {
+      return { useAuth: () => ({ isSuperadmin: true, profile: { uid: "admin-uid" } }) };
     }
     if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: Symbol("Fragment") };
     if (name === "next/link") return { __esModule: true, default: wrapper };
@@ -55,6 +68,10 @@ runInNewContext(compiled, {
     throw new Error(`Unexpected dependency: ${name}`);
   },
 });
+
+const guardedPage = testModule.exports.default();
+assert.equal(guardedPage.props.requiredRole, "draft-manager");
+console.log("✓ Direct access to rankings is guarded for organizers and superadmins");
 
 function resolve(node) {
   if (Array.isArray(node)) return node.map(resolve);

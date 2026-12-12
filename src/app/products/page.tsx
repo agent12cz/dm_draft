@@ -5,11 +5,11 @@ import Link from "next/link";
 import { Navbar } from "@/components/Navbar";
 import { PageContainer } from "@/components/PageContainer";
 import { Card } from "@/components/Card";
-import { getFirebaseClient } from "@/lib/firebase";
+import { useAuth } from "@/components/AuthProvider";
 import { callFirestoreWorker } from "@/lib/firestoreWorker";
+import { canManageDrafts } from "@/lib/roles";
 import {
   filterProductsBySport,
-  getProductSport,
   isProductSport,
   productSports,
   type ProductSport,
@@ -23,10 +23,14 @@ type Product = {
   defaultPrice: number;
   currency: "CZK";
   active: boolean;
+  archived: boolean;
+  createdByDisplayName: string;
+  canEdit: boolean;
   imageUrl?: string;
   sport: ProductSport;
   createdAt?: unknown;
   updatedAt?: unknown;
+  isOwner: boolean;
 };
 
 type ProductEditValue = {
@@ -46,6 +50,17 @@ type ProductFormValues = {
   sport: ProductSport;
 };
 
+type ProductOwnershipFilter = "all" | "mine" | "foreign";
+type ProductStatusFilter = "all" | "active" | "archived";
+
+function isProductOwnershipFilter(value: string): value is ProductOwnershipFilter {
+  return value === "all" || value === "mine" || value === "foreign";
+}
+
+function isProductStatusFilter(value: string): value is ProductStatusFilter {
+  return value === "all" || value === "active" || value === "archived";
+}
+
 function createInitialFormValues(sport: ProductSport): ProductFormValues {
   return {
     name: "",
@@ -57,8 +72,13 @@ function createInitialFormValues(sport: ProductSport): ProductFormValues {
 }
 
 function ProductsPageContent() {
+  const { profile } = useAuth();
+  const canCreateProducts = canManageDrafts(profile?.role);
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedSport, setSelectedSport] = useState<ProductSport>("NHL");
+  const [searchText, setSearchText] = useState("");
+  const [ownershipFilter, setOwnershipFilter] = useState<ProductOwnershipFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<ProductStatusFilter>("all");
   const [formValues, setFormValues] = useState<ProductFormValues>(() => createInitialFormValues("NHL"));
   const [editingValues, setEditingValues] = useState<Record<string, ProductEditValue>>({});
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
@@ -77,20 +97,11 @@ function ProductsPageContent() {
     setError(null);
 
     try {
-      const { db, firestoreApi } = await getFirebaseClient();
-      const snapshot = await firestoreApi.getDocs(firestoreApi.collection(db, "products"));
-      const loadedProducts = snapshot.docs
-        .map((document) => {
-          const data = document.data();
-          const sport = getProductSport(data.sport);
-          if (!sport) return null;
-          return {
-            id: document.id,
-            ...(data as Omit<Product, "id" | "sport">),
-            sport,
-          } as Product;
-        })
-        .filter((product): product is Product => product !== null);
+      const result = await callFirestoreWorker<{ products: Product[] }>("product.list");
+      if (!Array.isArray(result.products)) {
+        throw new Error("Server vrátil neplatný seznam boxů.");
+      }
+      const loadedProducts = result.products;
 
       setProducts(loadedProducts);
       setEditingValues(
@@ -194,6 +205,38 @@ function ProductsPageContent() {
     }
   }
 
+  async function handleArchiveProduct(product: Product) {
+    if (!window.confirm(`Archivovat box „${product.name}“? Zůstane zachovaný v existujících draftech a žebříčcích.`)) {
+      return;
+    }
+
+    setSavingProductId(product.id);
+    setError(null);
+    try {
+      await callFirestoreWorker("product.archive", { productId: product.id });
+      await loadProducts();
+    } catch (archiveError) {
+      console.error(archiveError);
+      setError(archiveError instanceof Error ? archiveError.message : "Nepodařilo se archivovat box.");
+    } finally {
+      setSavingProductId(null);
+    }
+  }
+
+  async function handleRestoreProduct(product: Product) {
+    setSavingProductId(product.id);
+    setError(null);
+    try {
+      await callFirestoreWorker("product.restore", { productId: product.id });
+      await loadProducts();
+    } catch (restoreError) {
+      console.error(restoreError);
+      setError(restoreError instanceof Error ? restoreError.message : "Nepodařilo se obnovit box.");
+    } finally {
+      setSavingProductId(null);
+    }
+  }
+
   function updateEditingValue(productId: string, field: keyof ProductEditValue, value: string | boolean) {
     setEditingValues((current) => ({
       ...current,
@@ -211,10 +254,21 @@ function ProductsPageContent() {
     }));
   }
 
-  const visibleProducts = useMemo(
+  const sportProducts = useMemo(
     () => filterProductsBySport(products, selectedSport),
     [products, selectedSport],
   );
+  const visibleProducts = useMemo(() => {
+    const query = searchText.trim().toLocaleLowerCase("cs-CZ");
+    return sportProducts.filter((product) => {
+      const matchesName = !query || product.name.toLocaleLowerCase("cs-CZ").includes(query);
+      const matchesOwner = ownershipFilter === "all" ||
+        (ownershipFilter === "mine" ? product.isOwner : !product.isOwner);
+      const matchesStatus = statusFilter === "all" ||
+        (statusFilter === "active" ? product.active && !product.archived : product.archived);
+      return matchesName && matchesOwner && matchesStatus;
+    });
+  }, [ownershipFilter, searchText, sportProducts, statusFilter]);
 
   function handleSelectSport(sport: ProductSport) {
     setSelectedSport(sport);
@@ -240,15 +294,17 @@ function ProductsPageContent() {
               </p>
             </div>
 
-            <Link
-              href="/rankings"
-              className="inline-flex items-center gap-2 rounded-2xl border border-[#18C964]/30 bg-[#18C964]/10 px-4 py-2.5 text-xs font-bold text-[#8ef0b5] transition hover:bg-[#18C964]/20 self-start sm:self-auto"
-            >
-              <span>
-  {selectedSport === "NHL" ? "🏒" : selectedSport === "NBA" ? "🏀" : selectedSport === "NFL" ? "🏈" : selectedSport === "MLB" ? "⚾" : "⚽"} Žebříčky atraktivity týmů
-</span>
-              <span>→</span>
-            </Link>
+            {profile?.role === "superadmin" ? (
+              <Link
+                href="/rankings"
+                className="inline-flex items-center gap-2 rounded-2xl border border-[#18C964]/30 bg-[#18C964]/10 px-4 py-2.5 text-xs font-bold text-[#8ef0b5] transition hover:bg-[#18C964]/20 self-start sm:self-auto"
+              >
+                <span>
+                  {selectedSport === "NHL" ? "🏒" : selectedSport === "NBA" ? "🏀" : selectedSport === "NFL" ? "🏈" : selectedSport === "MLB" ? "⚾" : "⚽"} Žebříčky atraktivity týmů
+                </span>
+                <span>→</span>
+              </Link>
+            ) : null}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -272,21 +328,64 @@ function ProductsPageContent() {
                 </button>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setFormValues(createInitialFormValues(selectedSport));
-                setIsAddFormOpen((open) => !open);
-              }}
-              aria-expanded={isAddFormOpen}
-              aria-controls="add-product-form"
-              className="inline-flex items-center justify-center rounded-xl bg-[#18C964] px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-[#13b15a]"
-            >
-              + Přidat box
-            </button>
+            {canCreateProducts ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setFormValues(createInitialFormValues(selectedSport));
+                  setIsAddFormOpen((open) => !open);
+                }}
+                aria-expanded={isAddFormOpen}
+                aria-controls="add-product-form"
+                className="inline-flex items-center justify-center rounded-xl bg-[#18C964] px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-[#13b15a]"
+              >
+                + Přidat box
+              </button>
+            ) : null}
           </div>
 
-          {isAddFormOpen ? (
+          <Card className="grid gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_12rem_12rem]">
+            <label className="grid gap-1.5 text-xs font-semibold text-slate-400">
+              Hledat podle názvu
+              <input
+                type="search"
+                value={searchText}
+                onChange={(event) => setSearchText(event.target.value)}
+                placeholder="Název boxu"
+                className="min-h-10 rounded-xl border border-slate-800 bg-slate-950/70 px-3 text-sm text-slate-100 outline-none transition placeholder:text-slate-500 focus:border-[#18C964]/50"
+              />
+            </label>
+            <label className="grid gap-1.5 text-xs font-semibold text-slate-400">
+              Vlastnictví
+              <select
+                value={ownershipFilter}
+                onChange={(event) => {
+                  if (isProductOwnershipFilter(event.target.value)) setOwnershipFilter(event.target.value);
+                }}
+                className="min-h-10 rounded-xl border border-slate-800 bg-slate-950/70 px-3 text-sm text-slate-100 outline-none transition focus:border-[#18C964]/50"
+              >
+                <option value="all">Všechny boxy</option>
+                <option value="mine">Moje boxy</option>
+                <option value="foreign">Cizí boxy</option>
+              </select>
+            </label>
+            <label className="grid gap-1.5 text-xs font-semibold text-slate-400">
+              Stav
+              <select
+                value={statusFilter}
+                onChange={(event) => {
+                  if (isProductStatusFilter(event.target.value)) setStatusFilter(event.target.value);
+                }}
+                className="min-h-10 rounded-xl border border-slate-800 bg-slate-950/70 px-3 text-sm text-slate-100 outline-none transition focus:border-[#18C964]/50"
+              >
+                <option value="active">Aktivní</option>
+                <option value="archived">Archivované</option>
+                <option value="all">Všechny</option>
+              </select>
+            </label>
+          </Card>
+
+          {isAddFormOpen && canCreateProducts ? (
           <Card className="space-y-4">
             <div>
               <h2 className="text-lg font-semibold text-white">Přidat nový box · {selectedSport}</h2>
@@ -354,7 +453,7 @@ function ProductsPageContent() {
             <div className="flex items-center justify-between gap-4">
               <div>
                 <h2 id="products-panel-title" className="text-lg font-semibold text-white">Uložené boxy · {selectedSport}</h2>
-                <p className="text-xs text-slate-400">Úpravy ceny, sezóny, obrázku a aktivního stavu.</p>
+                <p className="text-xs text-slate-400">Aktivní boxy jsou sdílené; upravovat je může jejich autor nebo superadmin.</p>
               </div>
             </div>
 
@@ -367,7 +466,11 @@ function ProductsPageContent() {
             {loading ? (
               <p className="text-sm text-slate-400">Načítám boxy z Firestore...</p>
             ) : visibleProducts.length === 0 ? (
-              <p className="text-sm text-slate-400">Pro sport {selectedSport} zatím nejsou žádné boxy.</p>
+              <p className="text-sm text-slate-400">
+                {sportProducts.length === 0
+                  ? `Pro sport ${selectedSport} zatím nejsou žádné boxy.`
+                  : "Vybraným filtrům neodpovídají žádné boxy."}
+              </p>
             ) : (
               <div
                 id="products-panel"
@@ -377,7 +480,7 @@ function ProductsPageContent() {
               >
                 {visibleProducts.map((product) => {
                   const currentValue = editingValues[product.id];
-                  const isEditing = editingProductId === product.id;
+                  const isEditing = product.canEdit && editingProductId === product.id;
 
                   return (
                     <div key={product.id} className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
@@ -396,21 +499,51 @@ function ProductsPageContent() {
                             <p className="mt-1 text-sm font-bold text-[#8ef0b5]">
                               {Number(product.defaultPrice).toLocaleString("cs-CZ")} Kč
                             </p>
+                            <p className="mt-1 truncate text-xs text-slate-500">
+                              Autor: {product.createdByDisplayName}
+                            </p>
                             <div className="mt-2 flex items-center justify-between gap-2">
                               <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                                product.active
+                                product.archived
+                                  ? "bg-amber-400/10 text-amber-200"
+                                  : product.active
                                   ? "bg-[#18C964]/10 text-[#8ef0b5]"
                                   : "bg-slate-800 text-slate-400"
                               }`}>
-                                {product.active ? "Aktivní" : "Neaktivní"}
+                                {product.archived ? "Archivováno" : product.active ? "Aktivní" : "Neaktivní"}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => setEditingProductId(product.id)}
-                                className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-200 transition hover:border-[#18C964]/50 hover:text-[#8ef0b5]"
-                              >
-                                Upravit
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                {product.canEdit ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingProductId(product.id)}
+                                      className="rounded-lg border border-slate-700 px-2 py-1 text-[10px] font-semibold text-slate-200 transition hover:border-[#18C964]/50 hover:text-[#8ef0b5]"
+                                    >
+                                      Upravit
+                                    </button>
+                                    {product.archived ? (
+                                      <button
+                                        type="button"
+                                        disabled={savingProductId !== null}
+                                        onClick={() => void handleRestoreProduct(product)}
+                                        className="rounded-lg border border-[#18C964]/30 px-2 py-1 text-[10px] font-semibold text-[#8ef0b5] transition hover:bg-[#18C964]/10 disabled:cursor-wait disabled:opacity-60"
+                                      >
+                                        {savingProductId === product.id ? "Obnovuji..." : "Obnovit"}
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={savingProductId !== null}
+                                        onClick={() => void handleArchiveProduct(product)}
+                                        className="rounded-lg border border-amber-400/30 px-2 py-1 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-400/10 disabled:cursor-wait disabled:opacity-60"
+                                      >
+                                        {savingProductId === product.id ? "Archivuji..." : "Archivovat"}
+                                      </button>
+                                    )}
+                                  </>
+                                ) : null}
+                              </div>
                             </div>
                           </div>
                         </div>
@@ -464,10 +597,11 @@ function ProductsPageContent() {
                           <input
                             type="checkbox"
                             checked={currentValue?.active ?? product.active}
+                            disabled={product.archived}
                             onChange={(event) => updateEditingValue(product.id, "active", event.target.checked)}
                             className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-[#18C964] focus:ring-[#18C964]"
                           />
-                          Aktivní
+                          {product.archived ? "Aktivní (nejprve obnovte archivovaný box)" : "Aktivní"}
                         </label>
                       </div>
 
@@ -519,7 +653,7 @@ function ProductsPageContent() {
 
 export default function ProductsPage() {
   return (
-    <AuthGuard>
+    <AuthGuard requiredRole="draft-manager">
       <ProductsPageContent />
     </AuthGuard>
   );

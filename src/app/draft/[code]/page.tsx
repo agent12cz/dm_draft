@@ -2,13 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
+import type { DocumentData, DocumentSnapshot } from "firebase/firestore";
 import { Navbar } from "@/components/Navbar";
 import { PageContainer } from "@/components/PageContainer";
 import { Card } from "@/components/Card";
 import { getFirebaseClient } from "@/lib/firebase";
 import { callFirestoreWorker, getDraftPrivateAccess } from "@/lib/firestoreWorker";
+import { startInstantAutoPick } from "@/lib/instantAutoPick";
 import { defaultDraftItems, normalizeDraftItem } from "@/lib/snakeDraft";
 import { ensureAllTeamsInOrder } from "@/lib/rankings";
+import { getTurnKey } from "@/lib/turnCountdown";
 import AuthGuard from "@/app/auth-guard";
 import { useAuth } from "@/components/AuthProvider";
 import { DraftChat } from "@/components/DraftChat";
@@ -222,8 +225,10 @@ function DraftDetailPageContent() {
     offset: number;
   } | null>(null);
   const drawingRef = useRef(false);
+  const refreshDraftRef = useRef<((signal: AbortSignal) => Promise<void>) | null>(null);
   const [userSearchError, setUserSearchError] = useState<string | null>(null);
   const [resultsTab, setResultsTab] = useState<"teams" | "history">("teams");
+  const [autoPickFeedback, setAutoPickFeedback] = useState<string | null>(null);
 
   const closeReplaceDialog = useCallback(() => {
     setReplaceSelection(null);
@@ -303,6 +308,95 @@ function DraftDetailPageContent() {
     let isMounted = true;
     let unsubscribe: (() => void) | null = null;
     let accessSequence = 0;
+    let accessRequestInFlight = false;
+    let latestSnapshot: {
+      id: string;
+      data: DocumentData;
+      requestId: number;
+    } | null = null;
+    let lastSnapshotSignature: string | null = null;
+
+    const processLatestSnapshot = async () => {
+      if (!isMounted || accessRequestInFlight || !latestSnapshot) return;
+      const current = latestSnapshot;
+      latestSnapshot = null;
+      accessRequestInFlight = true;
+      try {
+        const access = await getDraftPrivateAccess(current.id);
+        if (!isMounted || current.requestId !== accessSequence) return;
+        if (!access.authorized || (access.role !== "owner" && access.role !== "superadmin")) {
+          setDraft(null);
+          setError("Tento draft můžete spravovat pouze jako jeho organizátor.");
+          setIsLoading(false);
+          return;
+        }
+
+        const data = current.data;
+        const resolvedTurnDurationSeconds = data.turnDurationSeconds === null
+          ? null
+          : Number(data.turnDurationSeconds ?? 15);
+        const draftData = {
+          id: current.id,
+          title: data.title ?? "Bez názvu",
+          sport: data.sport ?? "NHL",
+          code: data.code ?? code,
+          status: data.status ?? "waiting",
+          createdAt: data.createdAt,
+          productName: data.productName ?? "",
+          productSeason: data.productSeason ?? "",
+          productPrice: Number(data.productPrice ?? 0),
+          productImageUrl: data.productImageUrl ?? "",
+          boxCount: Number(data.boxCount ?? 0),
+          boxPrice: Number(data.boxPrice ?? 0),
+          margin: Number(data.margin ?? 0),
+          targetBreakPrice: Number(data.targetBreakPrice ?? 0),
+          participantCount: Number(data.participantCount ?? 0),
+          participants: access.participants.map((participant, index) => normalizeParticipant(participant as DraftParticipant, index)),
+          participantSnapshot: access.participants,
+          currentPickIndex: Number(data.currentPickIndex ?? 0),
+          pickOrder: (data.pickOrder ?? []) as number[],
+          draftItems: (Array.isArray(data.draftItems) && data.draftItems.length > 0
+            ? data.draftItems as Array<DraftItem | string>
+            : defaultDraftItems
+          ).map((item) => normalizeDraftItem(item)),
+          availableItemIds: (data.availableItemIds ?? []) as string[],
+          history: (data.history ?? []) as DraftHistoryItem[],
+          turnDurationSeconds: resolvedTurnDurationSeconds,
+          turnStartedAt: data.turnStartedAt,
+          boxes: (data.boxes ?? []) as DraftBox[],
+          teamRanking: Array.isArray(data.teamRanking) ? (data.teamRanking as string[]) : undefined,
+          teamRankingLocked: Boolean(data.teamRankingLocked || (data.status && data.status !== "waiting")),
+          participantOrderDrawn: data.participantOrderDrawn === true,
+        };
+
+        setDraft(draftData);
+        if (Array.isArray(data.teamRanking) && data.teamRanking.length > 0) {
+          setRankingOrder(ensureAllTeamsInOrder(data.teamRanking as string[], draftData.draftItems));
+        } else {
+          setRankingOrder(draftData.draftItems.map((item) => item.id));
+        }
+        setParticipantNames(draftData.participants.map((participant) => participant.name));
+        const nextOption = getTurnDurationOption(resolvedTurnDurationSeconds);
+        setTurnDurationOption(nextOption);
+        if (resolvedTurnDurationSeconds !== null && nextOption === "custom") {
+          setCustomTurnDurationSeconds(String(resolvedTurnDurationSeconds));
+        } else {
+          setCustomTurnDurationSeconds("15");
+        }
+        setError(null);
+        setIsLoading(false);
+      } catch (accessError) {
+        console.error(accessError);
+        if (isMounted && current.requestId === accessSequence) {
+          lastSnapshotSignature = null;
+          setError("Nepodařilo se ověřit oprávnění k draftu.");
+          setIsLoading(false);
+        }
+      } finally {
+        accessRequestInFlight = false;
+        if (latestSnapshot) void processLatestSnapshot();
+      }
+    };
 
     void (async () => {
       try {
@@ -313,85 +407,31 @@ function DraftDetailPageContent() {
         }
 
         const draftRef = firestoreApi.doc(db, "publicDrafts", code);
+        const handleSnapshot = (snapshot: DocumentSnapshot) => {
+          if (snapshot.exists()) {
+            const data = snapshot.data();
+            const signature = JSON.stringify(data);
+            if (signature === lastSnapshotSignature) return;
+            lastSnapshotSignature = signature;
+            const requestId = ++accessSequence;
+            latestSnapshot = { id: snapshot.id, data, requestId };
+            void processLatestSnapshot();
+          } else {
+            if (lastSnapshotSignature === "missing") return;
+            accessSequence += 1;
+            latestSnapshot = null;
+            lastSnapshotSignature = "missing";
+            setDraft(null);
+            setIsLoading(false);
+          }
+        };
+        refreshDraftRef.current = async (signal) => {
+          const snapshot = await firestoreApi.getDocFromServer(draftRef);
+          if (!signal.aborted) handleSnapshot(snapshot);
+        };
         unsubscribe = firestoreApi.onSnapshot(
           draftRef,
-          (snapshot) => {
-            if (snapshot.exists()) {
-              const data = snapshot.data();
-              const requestId = ++accessSequence;
-              void getDraftPrivateAccess(snapshot.id).then((access) => {
-                if (!isMounted || requestId !== accessSequence) return;
-                if (!access.authorized || (access.role !== "owner" && access.role !== "admin")) {
-                  setDraft(null);
-                  setError("Tento draft můžete spravovat pouze jako jeho organizátor.");
-                  setIsLoading(false);
-                  return;
-                }
-              const resolvedTurnDurationSeconds = data.turnDurationSeconds === null
-                ? null
-                : Number(data.turnDurationSeconds ?? 15);
-              const draftData = {
-                id: snapshot.id,
-                title: data.title ?? "Bez názvu",
-                sport: data.sport ?? "NHL",
-                code: data.code ?? code,
-                status: data.status ?? "waiting",
-                createdAt: data.createdAt,
-                productName: data.productName ?? "",
-                productSeason: data.productSeason ?? "",
-                productPrice: Number(data.productPrice ?? 0),
-                productImageUrl: data.productImageUrl ?? "",
-                boxCount: Number(data.boxCount ?? 0),
-                boxPrice: Number(data.boxPrice ?? 0),
-                margin: Number(data.margin ?? 0),
-                targetBreakPrice: Number(data.targetBreakPrice ?? 0),
-                participantCount: Number(data.participantCount ?? 0),
-                participants: access.participants.map((participant, index) => normalizeParticipant(participant as DraftParticipant, index)),
-                participantSnapshot: access.participants,
-                currentPickIndex: Number(data.currentPickIndex ?? 0),
-                pickOrder: (data.pickOrder ?? []) as number[],
-                draftItems: (Array.isArray(data.draftItems) && data.draftItems.length > 0
-                  ? data.draftItems as Array<DraftItem | string>
-                  : defaultDraftItems
-                ).map((item) => normalizeDraftItem(item)),
-                availableItemIds: (data.availableItemIds ?? []) as string[],
-                history: (data.history ?? []) as DraftHistoryItem[],
-                turnDurationSeconds: resolvedTurnDurationSeconds,
-                turnStartedAt: data.turnStartedAt,
-                boxes: (data.boxes ?? []) as DraftBox[],
-                teamRanking: Array.isArray(data.teamRanking) ? (data.teamRanking as string[]) : undefined,
-                teamRankingLocked: Boolean(data.teamRankingLocked || (data.status && data.status !== "waiting")),
-                participantOrderDrawn: data.participantOrderDrawn === true,
-              };
-
-              setDraft(draftData);
-              if (Array.isArray(data.teamRanking) && data.teamRanking.length > 0) {
-                setRankingOrder(ensureAllTeamsInOrder(data.teamRanking as string[], draftData.draftItems));
-              } else {
-                setRankingOrder(draftData.draftItems.map((item) => item.id));
-              }
-              setParticipantNames(draftData.participants.map((participant) => participant.name));
-              const nextOption = getTurnDurationOption(resolvedTurnDurationSeconds);
-              setTurnDurationOption(nextOption);
-              if (resolvedTurnDurationSeconds !== null && nextOption === "custom") {
-                setCustomTurnDurationSeconds(String(resolvedTurnDurationSeconds));
-              } else {
-                setCustomTurnDurationSeconds("15");
-              }
-              setError(null);
-              setIsLoading(false);
-              }).catch((accessError) => {
-                console.error(accessError);
-                if (isMounted && requestId === accessSequence) {
-                  setError("Nepodařilo se ověřit oprávnění k draftu.");
-                  setIsLoading(false);
-                }
-              });
-            } else {
-              setDraft(null);
-              setIsLoading(false);
-            }
-          },
+          handleSnapshot,
           (loadError) => {
             console.error(loadError);
             setError("Nepodařilo se načíst draft z Firestore.");
@@ -407,9 +447,10 @@ function DraftDetailPageContent() {
 
     return () => {
       isMounted = false;
+      refreshDraftRef.current = null;
       unsubscribe?.();
     };
-  }, [code]);
+  }, [code, user?.uid, profile?.role]);
 
   useEffect(() => {
     let active = true;
@@ -499,6 +540,38 @@ function DraftDetailPageContent() {
   const remainingTurnSeconds = draft?.status === "drafting" && draft.turnDurationSeconds !== null && turnStartedAtDate
     ? Math.max(0, Math.ceil((turnStartedAtDate.getTime() + draft.turnDurationSeconds * 1000 - clockNow) / 1000))
     : null;
+  const currentTurnKey = draft && turnStartedAtDate
+    ? getTurnKey(draft.id, draft.currentPickIndex, turnStartedAtDate.getTime())
+    : null;
+  const autoPickDraftId = draft?.id;
+  const autoPickIndex = draft?.currentPickIndex;
+
+  useEffect(() => {
+    if (!user || !autoPickDraftId || autoPickIndex === undefined
+      || draft?.status !== "drafting" || remainingTurnSeconds !== 0 || !currentTurnKey) {
+      return;
+    }
+
+    return startInstantAutoPick({
+      draftId: autoPickDraftId,
+      currentPickIndex: autoPickIndex,
+      turnKey: currentTurnKey,
+      getIdToken: (forceRefresh) => user.getIdToken(forceRefresh),
+      refreshDraft: async (signal) => {
+        if (!refreshDraftRef.current) throw new Error("Draft listener is not ready.");
+        await refreshDraftRef.current(signal);
+      },
+      onMessage: setAutoPickFeedback,
+    });
+  }, [
+    autoPickDraftId,
+    autoPickIndex,
+    currentTurnKey,
+    draft?.status,
+    remainingTurnSeconds,
+    user,
+  ]);
+
   const availableItems = useMemo(() => {
     if (!draft) {
       return [] as DraftItem[];
@@ -1664,6 +1737,11 @@ function DraftDetailPageContent() {
                     <span className="text-xs text-slate-400">{completedPickCount} z {draft.draftItems.length} výběrů</span>
                   ) : null}
                 </div> : null}
+                {autoPickFeedback ? (
+                  <p className="text-xs text-amber-200" role="status" aria-live="polite">
+                    {autoPickFeedback}
+                  </p>
+                ) : null}
 
                 {draft.status !== "waiting" ? (
                   <div className="rounded-2xl border border-slate-800/80 bg-slate-950/70 p-4">
@@ -2572,7 +2650,7 @@ function DraftDetailPageContent() {
 
 export default function DraftDetailPage() {
   return (
-    <AuthGuard>
+    <AuthGuard requiredRole="draft-manager">
       <DraftDetailPageContent />
     </AuthGuard>
   );

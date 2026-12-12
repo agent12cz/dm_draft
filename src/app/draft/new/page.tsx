@@ -7,6 +7,7 @@ import { PageContainer } from "@/components/PageContainer";
 import { Card } from "@/components/Card";
 import { PrimaryButton } from "@/components/PrimaryButton";
 import { getFirebaseClient } from "@/lib/firebase";
+import { callFirestoreWorker } from "@/lib/firestoreWorker";
 import { createDraftWithUniqueCode } from "@/lib/createDraft";
 import { buildSnakeOrder, type DraftItem } from "@/lib/snakeDraft";
 import {
@@ -29,6 +30,7 @@ type Product = {
   defaultPrice: number;
   currency: "CZK";
   active: boolean;
+  archived?: boolean;
   imageUrl?: string;
   sport: ProductSport;
 };
@@ -70,6 +72,7 @@ function NewDraftPageContent() {
   const selectedSportRef = useRef<ProductSport>(initialValues.sport);
   const [products, setProducts] = useState<Product[]>([]);
   const [rankingsMap, setRankingsMap] = useState<Record<string, string[]>>({});
+  const [organizerRankingsMap, setOrganizerRankingsMap] = useState<Record<string, string[]>>({});
   const [selectedBoxes, setSelectedBoxes] = useState<BoxSelectionItem[]>([]);
   const [customTeamOrder, setCustomTeamOrder] = useState<string[] | null>(null);
   const [isRankingExpanded, setIsRankingExpanded] = useState(false);
@@ -92,9 +95,13 @@ function NewDraftPageContent() {
     () => selectedBoxes.every((box) => {
       const sportKey = createSportRankingKey(sport, box.productName, box.productSeason);
       const legacyNhlKey = createProductKey(box.productName, box.productSeason);
-      return Boolean(rankingsMap[sportKey] ?? (sport === "NHL" ? rankingsMap[legacyNhlKey] : undefined));
+      return Boolean(
+        organizerRankingsMap[box.productId] ??
+        rankingsMap[sportKey] ??
+        (sport === "NHL" ? rankingsMap[legacyNhlKey] : undefined),
+      );
     }),
-    [rankingsMap, selectedBoxes, sport],
+    [organizerRankingsMap, rankingsMap, selectedBoxes, sport],
   );
 
   useEffect(() => {
@@ -120,27 +127,32 @@ function NewDraftPageContent() {
               sport,
             } as Product;
           })
-          .filter((product): product is Product => Boolean(product?.active));
+          .filter((product): product is Product => Boolean(product?.active && !product.archived));
 
-        // Load saved team rankings
-        const rankingsSnapshot = await firestoreApi.getDocs(firestoreApi.collection(db, "teamRankings"));
+        // Default rankings remain public; organizer-specific rankings come only from the Worker.
+        const rankingsSnapshot = await callFirestoreWorker<{
+          defaults: Array<{ id: string; productKey: string; sport: ProductSport; teamOrder: string[] }>;
+          overrides: Array<{ productId: string; sport: ProductSport; teamOrder: string[] }>;
+        }>("ranking.list");
         const map: Record<string, string[]> = {};
-        for (const doc of rankingsSnapshot.docs) {
-          const data = doc.data();
-          const sport = getProductSport(data.sport);
-          if (!sport) continue;
-          const key = (data.productKey as string) || doc.id;
-          if (Array.isArray(data.teamOrder)) {
-            const teams = getTeamsForSport(sport);
-            map[key] = ensureAllTeamsInOrder(data.teamOrder as string[], teams);
-            map[doc.id] = map[key];
-          }
+        for (const ranking of rankingsSnapshot.defaults) {
+          const teams = getTeamsForSport(ranking.sport);
+          map[ranking.productKey] = ensureAllTeamsInOrder(ranking.teamOrder, teams);
+          map[ranking.id] = map[ranking.productKey];
+        }
+        const organizerMap: Record<string, string[]> = {};
+        for (const ranking of rankingsSnapshot.overrides) {
+          organizerMap[ranking.productId] = ensureAllTeamsInOrder(
+            ranking.teamOrder,
+            getTeamsForSport(ranking.sport),
+          );
         }
 
         if (!isMounted) return;
 
         setProducts(activeProducts);
         setRankingsMap(map);
+        setOrganizerRankingsMap(organizerMap);
 
         const selectedSportProducts = activeProducts.filter((product) => product.sport === selectedSportRef.current);
         setSelectedBoxes((current) => {
@@ -198,6 +210,7 @@ function NewDraftPageContent() {
   const calculatedRankingList = useMemo(() => {
     return calculateCombinedTeamRanking(
       selectedBoxes.map((b) => ({
+        productId: b.productId,
         sport,
         productName: b.productName,
         productSeason: b.productSeason,
@@ -206,8 +219,9 @@ function NewDraftPageContent() {
       })),
       sportTeams,
       rankingsMap,
+      organizerRankingsMap,
     );
-  }, [selectedBoxes, rankingsMap, sport, sportTeams]);
+  }, [organizerRankingsMap, selectedBoxes, rankingsMap, sport, sportTeams]);
 
   // Current active team order (either custom tweaked or automatic calculated)
   const activeTeamOrder = useMemo(() => {
@@ -596,6 +610,7 @@ function NewDraftPageContent() {
                       const productKey = createSportRankingKey(sport, box.productName, box.productSeason);
                       const legacyNhlKey = createProductKey(box.productName, box.productSeason);
                       const hasSavedRanking = Boolean(
+                        organizerRankingsMap[box.productId] ??
                         rankingsMap[productKey] ??
                         (sport === "NHL" ? rankingsMap[legacyNhlKey] : undefined),
                       );
@@ -965,7 +980,7 @@ function NewDraftPageContent() {
 
 export default function NewDraftPage() {
   return (
-    <AuthGuard>
+    <AuthGuard requiredRole="draft-manager">
       <NewDraftPageContent />
     </AuthGuard>
   );

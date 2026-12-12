@@ -9,6 +9,8 @@ import { DraftBoxGallery } from "../src/components/DraftBoxGallery.tsx";
 
 const require = createRequire(import.meta.url);
 const source = readFileSync(new URL("../src/app/page.tsx", import.meta.url), "utf8");
+assert.match(source, /callFirestoreWorker<\{ drafts: DraftDocument\[\] \}>\("draft\.list"\)/);
+assert.doesNotMatch(source, /onSnapshot[\s\S]{0,180}publicDrafts/);
 const compiled = ts.transpileModule(`${source}\nexport { HomeContent as TestContent };`, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText;
@@ -28,6 +30,7 @@ runInNewContext(compiled, {
         return [index === 0 ? fixtures : index === 1 ? false : initial, () => {}];
       },
       useEffect: () => {},
+      useCallback: (callback) => callback,
       useMemo: (callback) => callback(),
     };
     if (name === "next/link") return { __esModule: true, default: link };

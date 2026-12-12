@@ -53,6 +53,18 @@ Drafts are split between the publicly readable `publicDrafts` collection and the
 
 All client writes to drafts, chat, user profiles, products and rankings go through `/api/firestore`. The route verifies the Firebase ID token; the Worker checks ownership, role and participant assignment, then commits the authorized changes through the Firestore REST API using the Cloudflare Worker service-account secret. Direct Firestore client writes are denied by `firestore.rules`. The rules contain no date condition or automatic expiry, so the database access policy does not stop working after 1 January 2027. Firebase Functions and Cloud Scheduler are not required; this design remains compatible with Firebase Spark quotas. Cloudflare Worker usage and Firebase Spark quotas are separate.
 
+### Draft roles
+
+The canonical profile roles are `superadmin`, `organizer` and `player`. Legacy `admin` profiles continue to authorize as `superadmin`; legacy `participant` profiles continue to authorize as `player`. New profiles are assigned `player` by the Worker, and profile updates cannot change the role. The Worker permits draft creation only for organizers and superadmins; owners can manage a draft only while their profile has the organizer role, while superadmins can manage every draft. Participation, invitations, seat assignments, multiple positions, player priorities and automatic picks continue to be tied to the authenticated UID and assigned seats, not to an organizer role. Client-side route guards only shape the interface; Worker checks remain the security boundary. Firestore Rules remain unchanged and continue to deny direct client writes.
+
+Superadmins can use the **Uživatelé** page to list and filter registered profiles and promote players to organizers or demote organizers to players. Both listing and role updates are checked by the Worker. A role update changes only the target profile's `role` field, rejects self-edits and superadmin assignments, and does not delete user or draft data. The Worker's authorization reads the current profile on every request, so role changes apply to already authenticated sessions without requiring a new sign-in.
+
+### Shared box ownership
+
+Organizers and superadmins share active boxes when creating drafts. New box documents receive `createdByUid` from the verified Firebase ID token in the Worker; client-supplied authorship is rejected. Organizers can edit or archive only their own boxes, while superadmins can manage all boxes. Ownerless legacy boxes remain manageable only by superadmins until ownership migration is reviewed and applied. Product-list responses include only the author's display name, never their email. Archiving sets `archived` and deactivates the box without deleting its product document, so existing drafts and rankings keep their references.
+
+`npm run migrate:product-owners` runs a read-only dry run that plans to assign ownerless boxes to the verified superadmin UID `ibJdamjLbocPYNtmhRNKf8bbpkJ2`. The Worker verifies that this profile still exists and has the superadmin role, blocks apply when any record needs manual review, and uses update-time preconditions while changing only `createdByUid`. Review the report and back up the project before a future explicit `--apply`; this migration is not run during tests or deployment.
+
 ### Player invitations
 
 Organizers can mark one or more positions as waiting for registration and create one personal invitation for the selected positions. The link carries a 256-bit random token in its URL fragment, so the token is not sent in normal page requests; the Worker stores only its SHA-256 hash in the private `draftInvites` collection and private participant data. Invitation preview and claim require an authenticated account, and the claim transaction verifies the token, binds every selected position to the verified Firebase UID, and consumes the invitation atomically. Names and email addresses are never used to bind an account. Invitations can be revoked and replaced; registered players can still use the common draft code for open positions.
@@ -78,6 +90,22 @@ npm run migrate:firestore-privacy -- --apply
 ```
 
 The first command makes no changes. The second copies each destination and checks any pre-existing destination fields against the legacy data before deleting its source; conflicts stop the migration without deleting the conflicting legacy document. Source deletes use Firestore `updateTime` preconditions, so changes during migration abort rather than being silently lost. Run it in a maintenance window after stopping legacy-client writes, since new chat messages can otherwise arrive while subcollections are being copied. It is intended to be run by an operator and is not run as part of tests or deployment. Review the migration output and back up the project before applying it. Ownerless legacy drafts stay ownerless: participants can continue playing, but only a global administrator can perform organizer operations. No first-user ownership claim is performed.
+
+### Migrating legacy user roles
+
+The role migration command defaults to a read-only dry run. It reports accounts with the legacy `admin` role and any profiles needing manual review; other role mappings are summarized without listing every user's personal details. The proposed mapping is `admin` to `superadmin`, `participant` or a missing role to `player`; existing new roles remain unchanged. Unknown role values are never overwritten. It also checks both current and legacy draft ownership: accounts planned as `player` that own drafts are held for manual review so their existing organizer access is not silently removed. `--apply` aborts before writing anything while any account needs review. The migration uses Firestore update-time preconditions, so concurrent profile changes abort rather than being silently replaced. Do not pass `--apply` until the account report has been reviewed and the project has been backed up.
+
+```bash
+FIREBASE_PROJECT_ID=your-project-id \
+FIREBASE_SERVICE_ACCOUNT_FILE=/secure/path/service-account.json \
+npm run migrate:user-roles
+
+FIREBASE_PROJECT_ID=your-project-id \
+FIREBASE_SERVICE_ACCOUNT_FILE=/secure/path/service-account.json \
+npm run migrate:user-roles -- --apply
+```
+
+The dry run reads user profiles and the `draftPrivate` and legacy `drafts` collections to identify draft owners; it does not write any data. The `--apply` command writes only the `role` field for planned mappings. This migration is not run during deployment or tests. No production role migration was run as part of this implementation.
 
 Run `npm test` to execute application and Worker tests plus the Firestore Emulator rules tests. The rules tests verify public/private boundaries, deny direct client writes and confirm there is no time-based rule expiry.
 
