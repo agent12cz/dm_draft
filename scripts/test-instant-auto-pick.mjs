@@ -224,6 +224,15 @@ function createFirestoreMock(initialDraft) {
     if (url.includes("/documents/draftPrivate/")) {
       return Response.json({ error: { status: "NOT_FOUND" } }, { status: 404 });
     }
+    if (url.includes("/documents/users/")) {
+      if (url.includes("/documents/users/organizer-1")) {
+        return Response.json({
+          name: `projects/${PROJECT_ID}/databases/(default)/documents/users/organizer-1`,
+          fields: firestoreFields({ role: "organizer" }),
+        });
+      }
+      return Response.json({ error: { status: "NOT_FOUND" } }, { status: 404 });
+    }
 
     throw new Error(`Unexpected request: ${url}`);
   };

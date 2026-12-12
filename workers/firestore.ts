@@ -7,7 +7,12 @@ import {
   type AutoPickUpdate,
 } from "../src/lib/autoPick";
 import { getProductSport, isProductSport, type ProductSport } from "../src/lib/products";
-import { createSportRankingKey } from "../src/lib/rankings";
+import { getUserRole, type UserRole } from "../src/lib/roles";
+import {
+  createSportRankingKey,
+  ensureAllTeamsInOrder,
+  type TeamRankingRecord,
+} from "../src/lib/rankings";
 import { getTeamsForSport } from "../src/lib/sportsTeams";
 import { extendSnakeOrderForSkippedPick } from "../src/lib/snakeDraft";
 import { consumeRateLimit } from "./rateLimit";
@@ -19,8 +24,10 @@ export type DraftWorkerEnv = {
 
 /** Extra server-side checks applied inside the Firestore transaction. */
 export type DraftPickGuard = {
-  /** The turn is only picked when this user owns or participates in the draft. */
+  /** The turn is only picked when this user owns, participates in, or manages the draft. */
   userId?: string;
+  /** Profile document used to verify a superadmin in the same transaction. */
+  superadminProfileName?: string;
   /** The turn is only picked when the draft still waits for this pick index. */
   expectedPickIndex?: number;
 };
@@ -32,6 +39,8 @@ export type DraftPickOutcome =
     };
 
 const DRAFT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+type ManagedUserRole = UserRole | "unknown";
+export const VERIFIED_PRODUCT_MIGRATION_OWNER_UID = "ibJdamjLbocPYNtmhRNKf8bbpkJ2";
 
 function canonicalTeamIds(sport: ProductSport) {
   return getTeamsForSport(sport).map((team) => team.id);
@@ -407,12 +416,12 @@ function canRequestImmediatePick(
   fields: Record<string, unknown>,
   userId: string,
   privateFields?: DraftPrivateFields,
+  role?: UserRole | null,
 ) {
-  return (
-    privateFields?.ownerUserId === userId ||
-    fields.ownerUserId === userId ||
-    participantUserIds(fields, privateFields).includes(userId)
-  );
+  const isOwner = privateFields?.ownerUserId === userId || fields.ownerUserId === userId;
+  return participantUserIds(fields, privateFields).includes(userId) ||
+    (isOwner && role === "organizer") ||
+    role === "superadmin";
 }
 
 function asDocument(value: unknown): FirestoreDocument | null {
@@ -630,8 +639,19 @@ async function processExpiredDraft(
         transaction,
       );
       const privateFields = privateFieldsForDraft(fields, privateDocument);
-      if (guard?.userId && !canRequestImmediatePick(fields, guard.userId, privateFields)) {
-        return { status: "forbidden" };
+      if (guard?.userId) {
+        const isParticipant = participantUserIds(fields, privateFields).includes(guard.userId);
+        const profileDocument = guard.superadminProfileName
+          && !isParticipant
+          ? await getFirestoreDocument(request, accessToken, guard.superadminProfileName, transaction)
+          : null;
+        const profile = profileDocument?.fields
+          ? decodeFirestoreFields(profileDocument.fields)
+          : null;
+        const role = profile ? getUserRole(profile.role) : null;
+        if (!canRequestImmediatePick(fields, guard.userId, privateFields, role)) {
+          return { status: "forbidden" };
+        }
       }
       if (fields.status !== "drafting") {
         return { status: "changed" };
@@ -767,6 +787,11 @@ export async function runImmediateDraftPick(
 
   return processExpiredDraft(request, documentsBaseUrl, accessToken, documentName, {
     userId: params.userId,
+    superadminProfileName: documentResource(
+      env.FIREBASE_PROJECT_ID,
+      "users",
+      params.userId,
+    ),
     expectedPickIndex: params.expectedPickIndex,
   });
 }
@@ -864,7 +889,7 @@ type FirestoreDocumentWrite = {
   update: { name: string; fields: Record<string, FirestoreValue> };
   updateMask: { fieldPaths: string[] };
   updateTransforms?: Array<Record<string, unknown>>;
-  currentDocument?: { exists: boolean };
+  currentDocument?: { exists: boolean } | { updateTime: string };
 };
 
 const PRIVATE_PARTICIPANT_FIELDS = [
@@ -1005,14 +1030,14 @@ function visibleDraftParticipants(
   fields: Record<string, unknown>,
   privateFields: DraftPrivateFields,
   userId: string,
-  role: "owner" | "admin" | "participant" | "none",
+  role: "owner" | "superadmin" | "participant" | "none",
 ) {
   const publicParticipants = Array.isArray(fields.participants) ? fields.participants : [];
   const privateParticipants = privateFields.participants ?? [];
   return publicParticipants.map((participant, index) => {
     const publicValue = isRecord(participant) ? participant : {};
     const privateValue = privateParticipants[index] ?? {};
-    if (role === "owner" || role === "admin" || privateValue.userId === userId) {
+    if (role === "owner" || role === "superadmin" || privateValue.userId === userId) {
       const visiblePrivateValue = Object.fromEntries(
         Object.entries(privateValue).filter(([key]) => key !== "inviteHash"),
       );
@@ -1089,8 +1114,8 @@ async function getUserProfile(
   return document?.fields ? decodeFirestoreFields(document.fields) : null;
 }
 
-function isAdminProfile(profile: Record<string, unknown> | null) {
-  return profile?.role === "admin";
+function isSuperadminProfile(profile: Record<string, unknown> | null) {
+  return getUserRole(profile?.role) === "superadmin";
 }
 
 async function getDraftTransactionContext(
@@ -1300,14 +1325,14 @@ async function resolveParticipantEmails(
   return resolved;
 }
 
-function ownerOrAdmin(
+function ownerOrSuperadmin(
   context: Pick<DraftTransactionContext, "privateFields">,
   actorId: string,
-  isGlobalAdmin: boolean,
+  actorRole: UserRole | null,
 ) {
   const ownerId = context.privateFields.ownerUserId;
-  if (ownerId === actorId) return "owner";
-  if (isGlobalAdmin) return "admin";
+  if (actorRole === "superadmin") return "superadmin";
+  if (ownerId === actorId && actorRole === "organizer") return "owner";
   return null;
 }
 
@@ -1394,6 +1419,10 @@ async function createDraft(
     }
     const profile = await getUserProfile(request, accessToken, projectId, actorId);
     if (!profile) throw new FirestoreSecurityError(403, "A user profile is required.");
+    const role = getUserRole(profile.role);
+    if (role !== "organizer" && role !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may create drafts.");
+    }
 
     const participants = Array.isArray(source.participants) ? source.participants : [];
     const { publicParticipants, privateParticipants } = participantParts(participants);
@@ -1466,7 +1495,11 @@ async function createDraft(
               throw new FirestoreSecurityError(400, "A selected box no longer exists.");
             }
             const fields = decodeFirestoreFields(product.fields);
-            if (fields.active !== true || getProductSport(fields.sport) !== draftSport) {
+            if (
+              fields.active !== true ||
+              fields.archived === true ||
+              getProductSport(fields.sport) !== draftSport
+            ) {
               throw new FirestoreSecurityError(400, "Every selected box must be active and match the draft sport.");
             }
           }));
@@ -1576,16 +1609,16 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       loadDraftForAccess(request, projectId, accessToken, draftId),
       getUserProfile(request, accessToken, projectId, actorId),
     ]);
-    const admin = isAdminProfile(profile);
+    const actorRole = getUserRole(profile?.role);
     const ownerId = privateFields.ownerUserId;
     const index = participantIndexForUser(
       { fields, privateFields } as DraftTransactionContext,
       actorId,
     );
-    const role = ownerId === actorId
-      ? "owner"
-      : admin
-        ? "admin"
+    const role = actorRole === "superadmin"
+      ? "superadmin"
+      : ownerId === actorId && actorRole === "organizer"
+        ? "owner"
         : index >= 0
           ? "participant"
           : "none";
@@ -1709,7 +1742,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
@@ -1723,7 +1756,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     const inviteDocumentName = documentResource(projectId, "draftInvites", inviteHash);
 
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may create invitations.");
       }
       if (context.fields.status === "completed") {
@@ -1830,13 +1863,13 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
     const participantId = requireString(body.participantId, "participant ID", 128);
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may revoke invitations.");
       }
       const targetIndex = (context.privateFields.participants ?? []).findIndex(
@@ -2069,7 +2102,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
@@ -2083,7 +2116,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     }
 
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may edit this draft.");
       }
       validateExpectedDraftState(context, body.expected);
@@ -2300,12 +2333,12 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may draw participants.");
       }
       if (context.fields.status !== "waiting") {
@@ -2362,12 +2395,12 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may start this draft.");
       }
       if (context.fields.status !== "waiting") {
@@ -2528,12 +2561,12 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may skip a turn.");
       }
       const participants = Array.isArray(context.fields.participants)
@@ -2633,7 +2666,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
@@ -2646,7 +2679,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       accessToken,
       draftId,
       async (context) => {
-        const owner = ownerOrAdmin(context, actorId, isGlobalAdmin);
+        const owner = ownerOrSuperadmin(context, actorId, actorRole);
         if (!owner && participantIndexForUser(context, actorId) < 0) {
           throw new FirestoreSecurityError(403, "Only a draft participant may send messages.");
         }
@@ -2692,14 +2725,14 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
     const prefix = requireString(body.prefix, "search prefix", 100).trim();
     if (prefix.length < 1) return { users: [] };
     const draft = await loadDraftForAccess(request, projectId, accessToken, draftId);
-    if (!ownerOrAdmin(draft, actorId, isGlobalAdmin) || draft.fields.status !== "waiting") {
+    if (!ownerOrSuperadmin(draft, actorId, actorRole) || draft.fields.status !== "waiting") {
       throw new FirestoreSecurityError(403, "Only the draft owner may search users.");
     }
     const lowerPrefix = prefix.toLowerCase();
@@ -2805,12 +2838,12 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
-    isGlobalAdmin: boolean,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
     const draftId = requireString(body.draftId, "draft ID", 128);
     return runDraftTransaction(request, projectId, accessToken, draftId, async (context) => {
-      if (!ownerOrAdmin(context, actorId, isGlobalAdmin)) {
+      if (!ownerOrSuperadmin(context, actorId, actorRole)) {
         throw new FirestoreSecurityError(403, "Only the owner or a global administrator may delete this draft.");
       }
       return {
@@ -2823,15 +2856,159 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     });
   }
 
-  async function requireGlobalAdmin(
-    request: typeof fetch,
-    accessToken: string,
-    projectId: string,
+  function canManageProduct(
     actorId: string,
+    actorRole: UserRole | null,
+    productFields: Record<string, unknown>,
   ) {
-    if (!isAdminProfile(await getUserProfile(request, accessToken, projectId, actorId))) {
-      throw new FirestoreSecurityError(403, "Administrator access is required.");
+    return actorRole === "superadmin" ||
+      (actorRole === "organizer" && productFields.createdByUid === actorId);
+  }
+
+  function requireProductManager(
+    actorId: string,
+    actorRole: UserRole | null,
+    productFields: Record<string, unknown>,
+  ) {
+    if (!canManageProduct(actorId, actorRole, productFields)) {
+      throw new FirestoreSecurityError(403, "Only the box owner or a superadmin may manage this box.");
     }
+  }
+
+  async function listManagedDrafts(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+  ) {
+    if (actorRole !== "organizer" && actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may list drafts.");
+    }
+
+    const publicCollection = documentResource(projectId, "publicDrafts", "placeholder")
+      .replace(/\/placeholder$/, "");
+    const publicDocuments = await listCollectionDocuments(
+      request,
+      accessToken,
+      publicCollection,
+      "Firestore draft list",
+    );
+    let ownedDraftIds: Set<string> | null = null;
+
+    if (actorRole === "organizer") {
+      const privateCollection = documentResource(projectId, "draftPrivate", "placeholder")
+        .replace(/\/placeholder$/, "");
+      const privateDocuments = await listCollectionDocuments(
+        request,
+        accessToken,
+        privateCollection,
+        "Firestore draft ownership list",
+      );
+      ownedDraftIds = new Set(
+        privateDocuments.flatMap((document) => {
+          if (!document.name || !document.fields || !isRecord(document.fields)) {
+            throw new Error("A private draft has an invalid document shape.");
+          }
+          const privateFields = decodeFirestoreFields(document.fields);
+          const draftId = document.name.split("/").at(-1);
+          return privateFields.ownerUserId === actorId && draftId ? [draftId] : [];
+        }),
+      );
+    }
+
+    const drafts = publicDocuments.flatMap((document) => {
+      if (!document.name || !document.fields || !isRecord(document.fields)) {
+        throw new Error("A public draft has an invalid document shape.");
+      }
+      const draftId = document.name.split("/").at(-1);
+      if (!draftId || (ownedDraftIds && !ownedDraftIds.has(draftId))) return [];
+
+      const fields = decodeFirestoreFields(document.fields);
+      const publicFields = { ...fields };
+      delete publicFields.ownerUserId;
+      return [{ ...(plainValue(publicFields) as Record<string, unknown>), id: draftId }];
+    });
+
+    return { drafts };
+  }
+
+  async function listProducts(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+  ) {
+    if (actorRole !== "organizer" && actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may list boxes.");
+    }
+
+    const collectionPath = documentResource(projectId, "products", "placeholder")
+      .replace(/\/placeholder$/, "");
+    const documents = await listCollectionDocuments(
+      request,
+      accessToken,
+      collectionPath,
+      "Firestore product list",
+    );
+    const products = documents.flatMap((document) => {
+      if (!document.name || !document.fields || !isRecord(document.fields)) {
+        throw new Error("A product has an invalid document shape.");
+      }
+      const id = document.name.split("/").at(-1);
+      if (!id) throw new Error("A product has an invalid document ID.");
+      const fields = decodeFirestoreFields(document.fields);
+      const ownerUid = typeof fields.createdByUid === "string" && fields.createdByUid
+        ? fields.createdByUid
+        : null;
+      const active = fields.active === true;
+      const archived = fields.archived === true;
+      const isOwner = ownerUid === actorId;
+      if (actorRole !== "superadmin" && !isOwner && (!active || archived)) return [];
+
+      const sport = getProductSport(fields.sport);
+      if (!sport) return [];
+      return [{
+        id,
+        name: typeof fields.name === "string" ? fields.name : "",
+        season: typeof fields.season === "string" ? fields.season : "",
+        defaultPrice: typeof fields.defaultPrice === "number" ? fields.defaultPrice : 0,
+        currency: typeof fields.currency === "string" ? fields.currency : "CZK",
+        active,
+        archived,
+        imageUrl: typeof fields.imageUrl === "string" ? fields.imageUrl : undefined,
+        sport,
+        createdByUid: ownerUid,
+        createdAt: plainValue(fields.createdAt),
+        updatedAt: plainValue(fields.updatedAt),
+        isOwner,
+        canEdit: actorRole === "superadmin" || isOwner,
+      }];
+    });
+
+    const ownerIds = [...new Set(
+      products.flatMap((product) => product.createdByUid ? [product.createdByUid] : []),
+    )];
+    const ownerProfiles = await Promise.all(ownerIds.map(async (uid) => [
+      uid,
+      await getUserProfile(request, accessToken, projectId, uid),
+    ] as const));
+    const displayNames = new Map(ownerProfiles.map(([uid, profile]) => [
+      uid,
+      typeof profile?.displayName === "string" && profile.displayName.trim()
+        ? profile.displayName.trim()
+        : "Neznámý autor",
+    ]));
+
+    return {
+      products: products.map(({ createdByUid, ...product }) => ({
+        ...product,
+        createdByDisplayName: createdByUid
+          ? displayNames.get(createdByUid) ?? "Neznámý autor"
+          : "Autor není přiřazen",
+      })),
+    };
   }
 
   async function writeProduct(
@@ -2839,23 +3016,67 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
     isUpdate: boolean,
   ) {
-    await requireGlobalAdmin(request, accessToken, projectId, actorId);
+    if (actorRole !== "organizer" && actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may manage boxes.");
+    }
+    const allowedBodyFields = isUpdate
+      ? ["operation", "productId", "product"]
+      : ["operation", "product"];
+    if (Object.keys(body).some((key) => !allowedBodyFields.includes(key))) {
+      throw new FirestoreSecurityError(400, "Invalid product request.");
+    }
+
     const product = requireRecord(body.product, "Invalid product.");
+    const allowedProductFields = [
+      "name",
+      "season",
+      "defaultPrice",
+      "active",
+      "imageUrl",
+      "sport",
+    ];
+    if (Object.keys(product).some((key) => !allowedProductFields.includes(key))) {
+      throw new FirestoreSecurityError(400, "Product ownership and archive fields cannot be changed here.");
+    }
+
+    const id = isUpdate ? requireString(body.productId, "product ID", 128) : crypto.randomUUID();
+    if (id.includes("/")) throw new FirestoreSecurityError(400, "Invalid product ID.");
+    const documentName = documentResource(projectId, "products", id);
+    const existing = isUpdate
+      ? await getFirestoreDocument(request, accessToken, documentName)
+      : null;
+    if (isUpdate && (!existing?.fields || !isRecord(existing.fields))) {
+      throw new FirestoreSecurityError(404, "Box not found.");
+    }
+    const existingFields = existing?.fields ? decodeFirestoreFields(existing.fields) : {};
+    if (isUpdate) requireProductManager(actorId, actorRole, existingFields);
+
     const name = requireString(product.name, "product name", 160).trim();
     const season = requireString(product.season, "product season", 80).trim();
+    if (!name || !season) throw new FirestoreSecurityError(400, "Product name and season are required.");
     const price = Number(product.defaultPrice);
     if (!Number.isFinite(price) || price < 0) {
       throw new FirestoreSecurityError(400, "Invalid product price.");
     }
-    const active = product.active !== false;
-    const id = isUpdate ? requireString(body.productId, "product ID", 128) : crypto.randomUUID();
-    const existing = isUpdate
-      ? await getFirestoreDocument(request, accessToken, documentResource(projectId, "products", id))
-      : null;
-    const previousSport = decodeFirestoreValue(existing?.fields?.sport);
+    if (product.active !== undefined && typeof product.active !== "boolean") {
+      throw new FirestoreSecurityError(400, "Invalid product status.");
+    }
+    if (product.imageUrl !== undefined && product.imageUrl !== null && typeof product.imageUrl !== "string") {
+      throw new FirestoreSecurityError(400, "Invalid product image URL.");
+    }
+    const active = typeof product.active === "boolean"
+      ? product.active
+      : isUpdate
+        ? existingFields.active === true
+        : true;
+    if (isUpdate && existingFields.archived === true && active) {
+      throw new FirestoreSecurityError(400, "Archived boxes must be restored before activation.");
+    }
+    const previousSport = existingFields.sport;
     let sport: ProductSport;
     if (product.sport === undefined) {
       sport = isProductSport(previousSport) ? previousSport : "NHL";
@@ -2864,7 +3085,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     } else {
       throw new FirestoreSecurityError(400, "Invalid product sport.");
     }
-    const fields = {
+    const fields: Record<string, unknown> = {
       name,
       season,
       defaultPrice: price,
@@ -2873,9 +3094,11 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       sport,
       imageUrl: typeof product.imageUrl === "string" ? product.imageUrl.slice(0, 2048) : null,
     };
-    const baseUrl = firestoreDocumentsUrl(projectId);
-    const documentName = documentResource(projectId, "products", id);
-    const response = await request(`${baseUrl}:commit`, {
+    if (!isUpdate) {
+      fields.createdByUid = actorId;
+      fields.archived = false;
+    }
+    const response = await request(`${firestoreDocumentsUrl(projectId)}:commit`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${accessToken}`,
@@ -2893,7 +3116,9 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
                 serverTimestampTransform("updatedAt"),
               ],
             ),
-            ...(isUpdate ? {} : { currentDocument: { exists: false } }),
+            currentDocument: isUpdate
+              ? existing?.updateTime ? { updateTime: existing.updateTime } : { exists: true }
+              : { exists: false },
           },
         ],
       }),
@@ -2902,13 +3127,364 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     return { status: "saved", productId: id };
   }
 
+  async function setProductArchived(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+    body: Record<string, unknown>,
+    archived: boolean,
+  ) {
+    if (actorRole !== "organizer" && actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may manage boxes.");
+    }
+    if (Object.keys(body).some((key) => !["operation", "productId"].includes(key))) {
+      throw new FirestoreSecurityError(400, "Invalid product archive request.");
+    }
+    const id = requireString(body.productId, "product ID", 128);
+    if (id.includes("/")) throw new FirestoreSecurityError(400, "Invalid product ID.");
+    const documentName = documentResource(projectId, "products", id);
+    const existing = await getFirestoreDocument(request, accessToken, documentName);
+    if (!existing?.fields || !isRecord(existing.fields)) {
+      throw new FirestoreSecurityError(404, "Box not found.");
+    }
+    const fields = decodeFirestoreFields(existing.fields);
+    requireProductManager(actorId, actorRole, fields);
+    if ((fields.archived === true) === archived) {
+      return { status: "unchanged", productId: id, archived };
+    }
+
+    const updatedFields = archived
+      ? { active: false, archived: true }
+      : { active: false, archived: false };
+    const write = documentUpdateWrite(
+      documentName,
+      updatedFields,
+      ["active", "archived", "updatedAt"],
+      [serverTimestampTransform("updatedAt")],
+    );
+    write.currentDocument = existing.updateTime
+      ? { updateTime: existing.updateTime }
+      : { exists: true };
+    const response = await request(`${firestoreDocumentsUrl(projectId)}:commit`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ writes: [write] }),
+    });
+    await readJsonResponse(response, "Firestore product archive");
+    return { status: archived ? "archived" : "restored", productId: id, archived };
+  }
+
+  async function requireGlobalAdmin(
+    request: typeof fetch,
+    accessToken: string,
+    projectId: string,
+    actorId: string,
+  ) {
+    if (!isSuperadminProfile(await getUserProfile(request, accessToken, projectId, actorId))) {
+      throw new FirestoreSecurityError(403, "Administrator access is required.");
+    }
+  }
+
+  function organizerRankingDocumentId(ownerUid: string, productId: string) {
+    return `${ownerUid.length}_${ownerUid}${productId.length}_${productId}`;
+  }
+
+  async function resolveRankingOwner(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+    targetUid: unknown,
+  ) {
+    if (actorRole === "organizer") {
+      if (targetUid !== undefined) {
+        throw new FirestoreSecurityError(403, "Organizers may manage only their own rankings.");
+      }
+      return actorId;
+    }
+    if (actorRole !== "superadmin" || targetUid === undefined) {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may manage organizer rankings.");
+    }
+    const ownerUid = requireString(targetUid, "organizer UID", 128);
+    if (ownerUid.includes("/")) throw new FirestoreSecurityError(400, "Invalid organizer UID.");
+    const profile = await getUserProfile(request, accessToken, projectId, ownerUid);
+    if (!profile || getUserRole(profile.role) !== "organizer") {
+      throw new FirestoreSecurityError(404, "Organizer not found.");
+    }
+    return ownerUid;
+  }
+
+  async function listManagedRankings(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+    body: Record<string, unknown>,
+  ) {
+    if (Object.keys(body).some((key) => !["operation", "targetUid"].includes(key))) {
+      throw new FirestoreSecurityError(400, "Invalid ranking list request.");
+    }
+    if (actorRole !== "organizer" && actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only organizers and superadmins may view rankings.");
+    }
+
+    let targetUid: string | null = null;
+    if (actorRole === "organizer") {
+      if (body.targetUid !== undefined) {
+        throw new FirestoreSecurityError(403, "Organizers may view only their own rankings.");
+      }
+      targetUid = actorId;
+    } else if (body.targetUid !== undefined) {
+      targetUid = await resolveRankingOwner(
+        request,
+        projectId,
+        accessToken,
+        actorId,
+        actorRole,
+        body.targetUid,
+      );
+    }
+
+    const defaultCollection = documentResource(projectId, "teamRankings", "placeholder")
+      .replace(/\/placeholder$/, "");
+    const defaultDocuments = await listCollectionDocuments(
+      request,
+      accessToken,
+      defaultCollection,
+      "Firestore default ranking list",
+    );
+    const defaults: TeamRankingRecord[] = defaultDocuments.flatMap((document) => {
+      if (!document.name || !document.fields || !isRecord(document.fields)) {
+        throw new Error("A default ranking has an invalid document shape.");
+      }
+      const id = document.name.split("/").at(-1);
+      if (!id) throw new Error("A default ranking has an invalid document ID.");
+      const fields = decodeFirestoreFields(document.fields);
+      const sport = getProductSport(fields.sport);
+      if (!sport) return [];
+      return [{
+        id,
+        series: typeof fields.series === "string" ? fields.series : "",
+        season: typeof fields.season === "string" ? fields.season : "",
+        productKey: typeof fields.productKey === "string" ? fields.productKey : id,
+        sport,
+        teamOrder: ensureAllTeamsInOrder(
+          Array.isArray(fields.teamOrder) ? fields.teamOrder.filter((team): team is string => typeof team === "string") : [],
+          getTeamsForSport(sport),
+        ),
+        createdAt: plainValue(fields.createdAt),
+        updatedAt: plainValue(fields.updatedAt),
+        source: "default",
+      }];
+    });
+
+    let overrides: Array<TeamRankingRecord & { productId: string }> = [];
+    if (targetUid) {
+      const privateCollection = documentResource(projectId, "organizerRankings", "placeholder")
+        .replace(/\/placeholder$/, "");
+      const privateDocuments = await listCollectionDocuments(
+        request,
+        accessToken,
+        privateCollection,
+        "Firestore organizer ranking list",
+      );
+      overrides = privateDocuments.flatMap((document) => {
+        if (!document.name || !document.fields || !isRecord(document.fields)) {
+          throw new Error("An organizer ranking has an invalid document shape.");
+        }
+        const id = document.name.split("/").at(-1);
+        if (!id) throw new Error("An organizer ranking has an invalid document ID.");
+        const fields = decodeFirestoreFields(document.fields);
+        if (fields.ownerUid !== targetUid) return [];
+        if (typeof fields.productId !== "string" || !fields.productId) {
+          throw new Error("An organizer ranking has no box ID.");
+        }
+        const sport = getProductSport(fields.sport);
+        if (!sport) return [];
+        return [{
+          id,
+          productId: fields.productId,
+          series: typeof fields.series === "string" ? fields.series : "",
+          season: typeof fields.season === "string" ? fields.season : "",
+          productKey: typeof fields.productKey === "string" ? fields.productKey : id,
+          sport,
+          teamOrder: ensureAllTeamsInOrder(
+            Array.isArray(fields.teamOrder) ? fields.teamOrder.filter((team): team is string => typeof team === "string") : [],
+            getTeamsForSport(sport),
+          ),
+          createdAt: plainValue(fields.createdAt),
+          updatedAt: plainValue(fields.updatedAt),
+          source: "organizer",
+        }];
+      });
+    }
+
+    return { defaults, overrides };
+  }
+
+  async function saveOrganizerRanking(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+    body: Record<string, unknown>,
+  ) {
+    if (Object.keys(body).some((key) =>
+      !["operation", "scope", "targetUid", "productId", "teamOrder"].includes(key)
+    )) {
+      throw new FirestoreSecurityError(400, "Invalid organizer ranking update.");
+    }
+    const ownerUid = await resolveRankingOwner(
+      request,
+      projectId,
+      accessToken,
+      actorId,
+      actorRole,
+      body.targetUid,
+    );
+    const productId = requireString(body.productId, "box ID", 128);
+    if (productId.includes("/")) throw new FirestoreSecurityError(400, "Invalid box ID.");
+    const teamOrder = body.teamOrder;
+    if (
+      !Array.isArray(teamOrder) ||
+      teamOrder.length === 0 ||
+      teamOrder.length > 100 ||
+      teamOrder.some((team) => typeof team !== "string" || team.length > 128)
+    ) {
+      throw new FirestoreSecurityError(400, "Invalid team ranking.");
+    }
+
+    const product = await getFirestoreDocument(
+      request,
+      accessToken,
+      documentResource(projectId, "products", productId),
+    );
+    if (!product?.fields || !isRecord(product.fields)) {
+      throw new FirestoreSecurityError(404, "Box not found.");
+    }
+    const productFields = decodeFirestoreFields(product.fields);
+    const sport = getProductSport(productFields.sport);
+    if (!sport || !isCompleteTeamOrder(teamOrder, sport)) {
+      throw new FirestoreSecurityError(400, "The team ranking does not match the box sport.");
+    }
+    const series = typeof productFields.name === "string" ? productFields.name.trim() : "";
+    const season = typeof productFields.season === "string" ? productFields.season.trim() : "";
+    if (!series || !season) throw new FirestoreSecurityError(400, "The box has incomplete ranking metadata.");
+
+    const documentId = organizerRankingDocumentId(ownerUid, productId);
+    const documentName = documentResource(projectId, "organizerRankings", documentId);
+    const existing = await getFirestoreDocument(request, accessToken, documentName);
+    if (existing?.fields && isRecord(existing.fields)) {
+      const existingOwnerUid = decodeFirestoreFields(existing.fields).ownerUid;
+      if (existingOwnerUid !== ownerUid) {
+        throw new FirestoreSecurityError(409, "Organizer ranking identity conflict.");
+      }
+    }
+    const fields = {
+      ownerUid,
+      productId,
+      series,
+      season,
+      productKey: createSportRankingKey(sport, series, season),
+      sport,
+      teamOrder,
+    };
+    const transforms = [
+      ...(!existing?.fields?.createdAt ? [serverTimestampTransform("createdAt")] : []),
+      serverTimestampTransform("updatedAt"),
+    ];
+    const write = {
+      ...documentUpdateWrite(
+        documentName,
+        fields,
+        Object.keys(fields).concat(existing?.fields?.createdAt ? [] : ["createdAt"], ["updatedAt"]),
+        transforms,
+      ),
+      currentDocument: existing?.updateTime ? { updateTime: existing.updateTime } : { exists: false },
+    };
+    const response = await request(`${firestoreDocumentsUrl(projectId)}:commit`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ writes: [write] }),
+    });
+    await readJsonResponse(response, "Firestore organizer ranking write");
+    return { status: "saved", productId };
+  }
+
+  async function resetOrganizerRanking(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+    body: Record<string, unknown>,
+  ) {
+    if (Object.keys(body).some((key) =>
+      !["operation", "scope", "targetUid", "productId"].includes(key)
+    ) || (body.scope !== undefined && body.scope !== "organizer")) {
+      throw new FirestoreSecurityError(400, "Invalid organizer ranking reset.");
+    }
+    const ownerUid = await resolveRankingOwner(
+      request,
+      projectId,
+      accessToken,
+      actorId,
+      actorRole,
+      body.targetUid,
+    );
+    const productId = requireString(body.productId, "box ID", 128);
+    if (productId.includes("/")) throw new FirestoreSecurityError(400, "Invalid box ID.");
+    const documentName = documentResource(
+      projectId,
+      "organizerRankings",
+      organizerRankingDocumentId(ownerUid, productId),
+    );
+    const existing = await getFirestoreDocument(request, accessToken, documentName);
+    if (!existing) return { status: "unchanged", productId };
+    const existingFields = existing.fields && isRecord(existing.fields)
+      ? decodeFirestoreFields(existing.fields)
+      : {};
+    if (existingFields.ownerUid !== ownerUid || existingFields.productId !== productId) {
+      throw new FirestoreSecurityError(409, "Organizer ranking identity conflict.");
+    }
+    const write: Record<string, unknown> = { delete: documentName };
+    if (existing.updateTime) write.currentDocument = { updateTime: existing.updateTime };
+    const response = await request(`${firestoreDocumentsUrl(projectId)}:commit`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ writes: [write] }),
+    });
+    await readJsonResponse(response, "Firestore organizer ranking reset");
+    return { status: "reset", productId };
+  }
+
   async function writeRanking(
     request: typeof fetch,
     projectId: string,
     accessToken: string,
     actorId: string,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
+    const scope = body.scope ?? "default";
+    if (scope === "organizer") {
+      return saveOrganizerRanking(request, projectId, accessToken, actorId, actorRole, body);
+    }
+    if (scope !== "default") throw new FirestoreSecurityError(400, "Invalid ranking scope.");
     await requireGlobalAdmin(request, accessToken, projectId, actorId);
     const productKey = requireString(body.productKey, "ranking ID", 200);
     if (productKey.includes("/")) throw new FirestoreSecurityError(400, "Invalid ranking ID.");
@@ -2978,8 +3554,15 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     projectId: string,
     accessToken: string,
     actorId: string,
+    actorRole: UserRole | null,
     body: Record<string, unknown>,
   ) {
+    if (body.scope === "organizer") {
+      return resetOrganizerRanking(request, projectId, accessToken, actorId, actorRole, body);
+    }
+    if (body.scope !== undefined && body.scope !== "default") {
+      throw new FirestoreSecurityError(400, "Invalid ranking scope.");
+    }
     await requireGlobalAdmin(request, accessToken, projectId, actorId);
     const rankingId = requireString(body.rankingId, "ranking ID", 200);
     if (rankingId.includes("/")) throw new FirestoreSecurityError(400, "Invalid ranking ID.");
@@ -3030,7 +3613,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
           uid: actor.uid,
           displayName,
           email,
-          role: profile?.role === "admin" ? "admin" : "participant",
+          role: getUserRole(profile?.role) ? profile?.role : "player",
         };
         const write = documentUpdateWrite(
           name,
@@ -3065,6 +3648,131 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     throw new FirestoreSecurityError(409, "Could not save the user profile.");
   }
 
+  function getManagedUserRole(value: unknown): ManagedUserRole {
+    const role = getUserRole(value);
+    if (role) return role;
+    return value == null ? "player" : "unknown";
+  }
+
+  async function listManagedUsers(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorRole: UserRole | null,
+  ) {
+    if (actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only superadmins may list users.");
+    }
+
+    const collectionPath = documentResource(projectId, "users", "placeholder")
+      .replace(/\/placeholder$/, "");
+    const documents = await listCollectionDocuments(
+      request,
+      accessToken,
+      collectionPath,
+      "Firestore user list",
+    );
+    const users = documents.map((document) => {
+      if (!document.name || !document.fields || !isRecord(document.fields)) {
+        throw new Error("A user profile has an invalid document shape.");
+      }
+      const uid = document.name.split("/").at(-1);
+      if (!uid) throw new Error("A user profile has an invalid document ID.");
+      const profile = decodeFirestoreFields(document.fields);
+      return {
+        uid,
+        displayName: typeof profile.displayName === "string" ? profile.displayName : "",
+        email: typeof profile.email === "string" ? profile.email : "",
+        role: getManagedUserRole(profile.role),
+      };
+    });
+    users.sort((left, right) =>
+      left.displayName.localeCompare(right.displayName, "cs", { sensitivity: "base" }) ||
+      left.email.localeCompare(right.email, "cs", { sensitivity: "base" }),
+    );
+    return { users };
+  }
+
+  async function updateManagedUserRole(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    actorRole: UserRole | null,
+    body: Record<string, unknown>,
+  ) {
+    if (actorRole !== "superadmin") {
+      throw new FirestoreSecurityError(403, "Only superadmins may change user roles.");
+    }
+    if (Object.keys(body).some((key) => !["operation", "uid", "role"].includes(key))) {
+      throw new FirestoreSecurityError(400, "Invalid user role update.");
+    }
+
+    const uid = requireString(body.uid, "user ID", 128);
+    if (uid.includes("/")) throw new FirestoreSecurityError(400, "Invalid user ID.");
+    if (uid === actorId) {
+      throw new FirestoreSecurityError(403, "Superadmins cannot change their own role.");
+    }
+    if (body.role !== "organizer" && body.role !== "player") {
+      throw new FirestoreSecurityError(400, "Only player and organizer roles may be assigned.");
+    }
+    const nextRole = body.role;
+    const baseUrl = firestoreDocumentsUrl(projectId);
+    const documentName = documentResource(projectId, "users", uid);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const started = await postJson<{ transaction?: string }>(
+        request,
+        `${baseUrl}:beginTransaction`,
+        accessToken,
+        { options: { readWrite: {} } },
+        "Firestore begin user role update",
+      );
+      if (!started.transaction) throw new Error("Firestore did not return a transaction ID.");
+      const transaction = started.transaction;
+      let committed = false;
+      let aborted = false;
+      try {
+        const document = await getFirestoreDocument(request, accessToken, documentName, transaction);
+        if (!document?.fields || !isRecord(document.fields)) {
+          throw new FirestoreSecurityError(404, "User profile not found.");
+        }
+        const profile = decodeFirestoreFields(document.fields);
+        const currentRole = getUserRole(profile.role);
+        if (currentRole !== "player" && currentRole !== "organizer") {
+          throw new FirestoreSecurityError(403, "This account role cannot be changed through user management.");
+        }
+        if (currentRole === nextRole) {
+          return { status: "unchanged", uid, role: nextRole };
+        }
+
+        const response = await request(`${baseUrl}:commit`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${accessToken}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            transaction,
+            writes: [documentUpdateWrite(documentName, { role: nextRole }, ["role"])],
+          }),
+        });
+        if (response.status === 409) {
+          aborted = true;
+          continue;
+        }
+        await readJsonResponse(response, "Firestore user role update");
+        committed = true;
+        return { status: "updated", uid, role: nextRole };
+      } finally {
+        if (!committed && !aborted) {
+          await rollbackTransaction(request, baseUrl, accessToken, transaction);
+        }
+      }
+    }
+    throw new FirestoreSecurityError(409, "The user profile changed during the role update.");
+  }
+
   export async function executeFirestoreSecurityOperation(
     env: DraftWorkerEnv,
     actor: { uid: string; email?: string },
@@ -3078,7 +3786,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     const projectId = env.FIREBASE_PROJECT_ID;
     const accessToken = await getAccessToken(env, request);
     const profile = await getUserProfile(request, accessToken, projectId, actor.uid);
-    const globalAdmin = isAdminProfile(profile);
+    const actorRole = getUserRole(profile?.role);
 
     switch (operation) {
       case "profile.get":
@@ -3086,6 +3794,19 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
         return { profile: plainValue(profile) as Record<string, unknown> };
       case "profile.save":
         return upsertUserProfile(request, projectId, accessToken, actor, body);
+      case "users.list":
+        return listManagedUsers(request, projectId, accessToken, actorRole);
+      case "users.set-role":
+        return updateManagedUserRole(
+          request,
+          projectId,
+          accessToken,
+          actor.uid,
+          actorRole,
+          body,
+        );
+      case "draft.list":
+        return listManagedDrafts(request, projectId, accessToken, actor.uid, actorRole);
       case "draft.create":
         return createDraft(request, projectId, accessToken, actor.uid, body);
       case "draft.access":
@@ -3100,39 +3821,79 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       case "draft.join":
         return joinDraft(request, projectId, accessToken, actor, body);
       case "invite.create":
-        return createDraftInvitation(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return createDraftInvitation(request, projectId, accessToken, actor.uid, actorRole, body);
       case "invite.revoke":
-        return revokeDraftInvitation(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return revokeDraftInvitation(request, projectId, accessToken, actor.uid, actorRole, body);
       case "invite.preview":
         return previewDraftInvitation(request, projectId, accessToken, body);
       case "invite.claim":
         return claimDraftInvitation(request, projectId, accessToken, actor, body);
       case "draft.update":
-        return updateDraft(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return updateDraft(request, projectId, accessToken, actor.uid, actorRole, body);
       case "draft.draw":
-        return drawDraftParticipants(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return drawDraftParticipants(request, projectId, accessToken, actor.uid, actorRole, body);
       case "draft.start":
-        return startDraftSecurely(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return startDraftSecurely(request, projectId, accessToken, actor.uid, actorRole, body);
       case "draft.pick":
         return pickDraftItem(request, projectId, accessToken, actor.uid, body);
       case "draft.skip":
-        return skipDraftTurn(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return skipDraftTurn(request, projectId, accessToken, actor.uid, actorRole, body);
       case "draft.priorities":
         return savePlayerPriorities(request, projectId, accessToken, actor.uid, body);
       case "draft.message":
-        return sendDraftMessage(request, env, projectId, accessToken, actor.uid, globalAdmin, body);
+        return sendDraftMessage(request, env, projectId, accessToken, actor.uid, actorRole, body);
       case "draft.search-users":
-        return searchDraftUsers(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return searchDraftUsers(request, projectId, accessToken, actor.uid, actorRole, body);
       case "draft.delete":
-        return deleteDraft(request, projectId, accessToken, actor.uid, globalAdmin, body);
+        return deleteDraft(request, projectId, accessToken, actor.uid, actorRole, body);
       case "product.create":
-        return writeProduct(request, projectId, accessToken, actor.uid, body, false);
+        return writeProduct(request, projectId, accessToken, actor.uid, actorRole, body, false);
       case "product.update":
-        return writeProduct(request, projectId, accessToken, actor.uid, body, true);
+        return writeProduct(request, projectId, accessToken, actor.uid, actorRole, body, true);
+      case "product.list":
+        return listProducts(request, projectId, accessToken, actor.uid, actorRole);
+      case "product.archive":
+        return setProductArchived(
+          request,
+          projectId,
+          accessToken,
+          actor.uid,
+          actorRole,
+          body,
+          true,
+        );
+      case "product.restore":
+        return setProductArchived(
+          request,
+          projectId,
+          accessToken,
+          actor.uid,
+          actorRole,
+          body,
+          false,
+        );
+      case "ranking.list":
+        return listManagedRankings(
+          request,
+          projectId,
+          accessToken,
+          actor.uid,
+          actorRole,
+          body,
+        );
       case "ranking.save":
-        return writeRanking(request, projectId, accessToken, actor.uid, body);
+        return writeRanking(request, projectId, accessToken, actor.uid, actorRole, body);
       case "ranking.delete":
-        return deleteRanking(request, projectId, accessToken, actor.uid, body);
+        return deleteRanking(request, projectId, accessToken, actor.uid, actorRole, body);
+      case "ranking.reset":
+        return resetOrganizerRanking(
+          request,
+          projectId,
+          accessToken,
+          actor.uid,
+          actorRole,
+          body,
+        );
       default:
         throw new FirestoreSecurityError(400, "Unsupported Firestore operation.");
     }
@@ -3142,6 +3903,7 @@ async function listCollectionDocuments(
     request: typeof fetch,
     accessToken: string,
     collectionPath: string,
+    operation = "Firestore migration document list",
 ) {
     const documents: FirestoreDocument[] = [];
     let pageToken = "";
@@ -3156,7 +3918,7 @@ async function listCollectionDocuments(
       });
       const page = await readJsonResponse<{ documents?: FirestoreDocument[]; nextPageToken?: string }>(
         response,
-        "Firestore migration document list",
+        operation,
       );
       if (Array.isArray(page.documents)) documents.push(...page.documents);
       pageToken = page.nextPageToken ?? "";
@@ -3164,11 +3926,247 @@ async function listCollectionDocuments(
     return documents;
 }
 
+export async function runUserRoleMigration(
+  env: DraftWorkerEnv,
+  request: typeof fetch = fetch,
+  apply = false,
+) {
+  if (!env.FIREBASE_PROJECT_ID || !env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    throw new Error("FIREBASE_PROJECT_ID and FIREBASE_SERVICE_ACCOUNT_JSON must be configured.");
+  }
+
+  const projectId = env.FIREBASE_PROJECT_ID;
+  const accessToken = await getAccessToken(env, request);
+  const userDocuments = await listCollectionDocuments(
+    request,
+    accessToken,
+    documentResource(projectId, "users", "placeholder").replace(/\/placeholder$/, ""),
+  );
+  const ownerDrafts = new Map<string, Set<string>>();
+  for (const collection of ["draftPrivate", "drafts"]) {
+    const draftDocuments = await listCollectionDocuments(
+      request,
+      accessToken,
+      documentResource(projectId, collection, "placeholder").replace(/\/placeholder$/, ""),
+    );
+    for (const document of draftDocuments) {
+      if (!document.name || !document.fields || !isRecord(document.fields)) {
+        throw new Error(`A draft in ${collection} has an invalid document shape.`);
+      }
+      const ownerUserId = decodeFirestoreFields(document.fields).ownerUserId;
+      const draftId = document.name.split("/").at(-1);
+      if (typeof ownerUserId !== "string" || !ownerUserId || !draftId) continue;
+      const ownedDraftIds = ownerDrafts.get(ownerUserId) ?? new Set<string>();
+      ownedDraftIds.add(draftId);
+      ownerDrafts.set(ownerUserId, ownedDraftIds);
+    }
+  }
+  const accounts: Array<{
+    uid: string;
+    displayName: string;
+    email: string;
+    currentRole: string | null;
+    plannedRole: string | null;
+    ownedDraftCount: number;
+    status: "change" | "unchanged" | "review";
+  }> = [];
+  const pendingWrites: Array<{
+    uid: string;
+    documentName: string;
+    updateTime: string;
+    role: UserRole;
+  }> = [];
+  let applied = 0;
+
+  for (const document of userDocuments) {
+    const documentName = document.name;
+    if (!documentName || !document.fields || !isRecord(document.fields)) {
+      throw new Error("A user profile in Firestore has an invalid document shape.");
+    }
+
+    const uid = documentName.split("/").at(-1);
+    if (!uid) throw new Error("A user profile in Firestore has an invalid document ID.");
+    const profile = decodeFirestoreFields(document.fields);
+    const currentRole = typeof profile.role === "string" ? profile.role : null;
+    const plannedRole = currentRole === "admin"
+      ? "superadmin"
+      : currentRole === "participant" || currentRole === null
+        ? "player"
+        : getUserRole(currentRole);
+    const ownedDraftCount = ownerDrafts.get(uid)?.size ?? 0;
+    const needsOwnerReview = plannedRole === "player" && ownedDraftCount > 0;
+    const missingUpdateTime = plannedRole !== null &&
+      plannedRole !== currentRole &&
+      !document.updateTime;
+    const status = plannedRole === null || needsOwnerReview || missingUpdateTime
+      ? "review"
+      : plannedRole === currentRole
+        ? "unchanged"
+        : "change";
+
+    accounts.push({
+      uid,
+      displayName: typeof profile.displayName === "string" ? profile.displayName : "",
+      email: typeof profile.email === "string" ? profile.email : "",
+      currentRole,
+      plannedRole,
+      ownedDraftCount,
+      status,
+    });
+
+    if (status === "change") {
+      if (document.updateTime && plannedRole) {
+        pendingWrites.push({
+          uid,
+          documentName,
+          updateTime: document.updateTime,
+          role: plannedRole,
+        });
+      }
+    }
+  }
+
+  const needsReview = accounts.filter((account) => account.status === "review").length;
+  if (apply && needsReview > 0) {
+    throw new Error("Role migration is blocked until every manual-review account is resolved.");
+  }
+
+  if (apply) {
+    for (const pending of pendingWrites) {
+      const write = documentUpdateWrite(pending.documentName, { role: pending.role }, ["role"]);
+      write.currentDocument = { updateTime: pending.updateTime };
+      await commitMigrationWrites(
+        request,
+        firestoreDocumentsUrl(projectId),
+        accessToken,
+        [write],
+        "Firestore role migration commit",
+      );
+      applied += 1;
+    }
+  }
+
+  return {
+    scanned: userDocuments.length,
+    planned: pendingWrites.length,
+    applied,
+    needsReview,
+    accounts,
+  };
+}
+
+export async function runProductOwnershipMigration(
+  env: DraftWorkerEnv,
+  request: typeof fetch = fetch,
+  apply = false,
+  ownerUid = VERIFIED_PRODUCT_MIGRATION_OWNER_UID,
+) {
+  if (!env.FIREBASE_PROJECT_ID || !env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    throw new Error("FIREBASE_PROJECT_ID and FIREBASE_SERVICE_ACCOUNT_JSON must be configured.");
+  }
+  if (!ownerUid || ownerUid.includes("/")) {
+    throw new Error("A valid product migration owner UID is required.");
+  }
+
+  const projectId = env.FIREBASE_PROJECT_ID;
+  const accessToken = await getAccessToken(env, request);
+  const ownerProfile = await getUserProfile(request, accessToken, projectId, ownerUid);
+  if (!isSuperadminProfile(ownerProfile)) {
+    throw new Error("The product migration owner must be an existing superadmin account.");
+  }
+
+  const products = await listCollectionDocuments(
+    request,
+    accessToken,
+    documentResource(projectId, "products", "placeholder").replace(/\/placeholder$/, ""),
+    "Firestore product ownership migration list",
+  );
+  const accounts: Array<{
+    productId: string;
+    name: string;
+    currentOwnerUid: string | null;
+    status: "assign" | "unchanged" | "review";
+  }> = [];
+  const pendingWrites: Array<{
+    documentName: string;
+    updateTime: string;
+  }> = [];
+
+  for (const document of products) {
+    if (!document.name || !document.fields || !isRecord(document.fields)) {
+      throw new Error("A product has an invalid document shape.");
+    }
+    const productId = document.name.split("/").at(-1);
+    if (!productId) throw new Error("A product has an invalid document ID.");
+    const fields = decodeFirestoreFields(document.fields);
+    const rawOwnerUid = fields.createdByUid;
+    const currentOwnerUid = typeof rawOwnerUid === "string" && rawOwnerUid.trim()
+      ? rawOwnerUid
+      : null;
+    const missingOwner = rawOwnerUid == null ||
+      (typeof rawOwnerUid === "string" && !rawOwnerUid.trim());
+    const status = !missingOwner && typeof rawOwnerUid !== "string"
+      ? "review"
+      : currentOwnerUid
+        ? "unchanged"
+        : document.updateTime
+          ? "assign"
+          : "review";
+
+    accounts.push({
+      productId,
+      name: typeof fields.name === "string" ? fields.name : "",
+      currentOwnerUid,
+      status,
+    });
+    if (status === "assign" && document.updateTime) {
+      pendingWrites.push({
+        documentName: document.name,
+        updateTime: document.updateTime,
+      });
+    }
+  }
+
+  const needsReview = accounts.filter((product) => product.status === "review").length;
+  if (apply && needsReview > 0) {
+    throw new Error("Product ownership migration is blocked until every manual-review record is resolved.");
+  }
+
+  let applied = 0;
+  if (apply) {
+    for (const pending of pendingWrites) {
+      const write = documentUpdateWrite(
+        pending.documentName,
+        { createdByUid: ownerUid },
+        ["createdByUid"],
+      );
+      write.currentDocument = { updateTime: pending.updateTime };
+      await commitMigrationWrites(
+        request,
+        firestoreDocumentsUrl(projectId),
+        accessToken,
+        [write],
+        "Firestore product ownership migration commit",
+      );
+      applied += 1;
+    }
+  }
+
+  return {
+    scanned: products.length,
+    planned: pendingWrites.length,
+    applied,
+    needsReview,
+    products: accounts,
+  };
+}
+
 async function commitMigrationWrites(
     request: typeof fetch,
     baseUrl: string,
     accessToken: string,
     writes: unknown[],
+    operation = "Firestore privacy migration commit",
 ) {
     for (let offset = 0; offset < writes.length; offset += 400) {
       const response = await request(`${baseUrl}:commit`, {
@@ -3179,7 +4177,7 @@ async function commitMigrationWrites(
         },
         body: JSON.stringify({ writes: writes.slice(offset, offset + 400) }),
       });
-      await readJsonResponse(response, "Firestore privacy migration commit");
+      await readJsonResponse(response, operation);
     }
 }
 

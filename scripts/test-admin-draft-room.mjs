@@ -19,7 +19,10 @@ let captureEffects = false;
 let snapshotListener;
 let snapshotDraft;
 let resultsTab = "teams";
+let accessCallCount = 0;
+let testRole = "admin";
 const effects = [];
+const autoPickCalls = [];
 const hooks = {
   useState(initial) {
     const index = stateIndex++;
@@ -43,7 +46,12 @@ runInNewContext(compiled, {
     if (name === "react") return hooks;
     if (name === "next/link") return { __esModule: true, default: container };
     if (name === "next/navigation") return { useParams: () => ({ code: "TEST" }) };
-    if (name === "@/components/AuthProvider") return { useAuth: () => ({ user: { uid: "admin" }, profile: { role: "admin" } }) };
+    if (name === "@/components/AuthProvider") return {
+      useAuth: () => ({
+        user: { uid: testRole, getIdToken: async () => "test-token" },
+        profile: { role: testRole },
+      }),
+    };
     if (name === "@/components/DraftChat") return { DraftChat: chat };
     if (name === "@/components/Navbar") return { Navbar: () => null };
     if (name === "@/components/PageContainer") return { PageContainer: container };
@@ -55,11 +63,23 @@ runInNewContext(compiled, {
     } }) };
     if (name === "@/lib/firestoreWorker") return {
       callFirestoreWorker: async () => ({}),
-      getDraftPrivateAccess: async () => ({
-        authorized: true,
-        role: "owner",
-        participants: fixture?.participants ?? [],
-      }),
+      getDraftPrivateAccess: async () => {
+        accessCallCount += 1;
+        return {
+          authorized: true,
+          role: testRole === "superadmin" ? "superadmin" : "owner",
+          participants: fixture?.participants ?? [],
+        };
+      },
+    };
+    if (name === "@/lib/instantAutoPick") return {
+      startInstantAutoPick: (options) => {
+        autoPickCalls.push(options);
+        return () => {};
+      },
+    };
+    if (name === "@/lib/turnCountdown") return {
+      getTurnKey: (draftId, pickIndex, startedAt) => `${draftId}-${pickIndex}-${startedAt}`,
     };
     if (name === "@/lib/snakeDraft") return { normalizeDraftItem: (item) => item };
     if (name.startsWith("@/lib/")) return {};
@@ -205,9 +225,34 @@ assert.ok(snapshotListener);
 snapshotListener({ id: "TEST", exists: () => true, data: () => fixture });
 for (let index = 0; index < 8; index += 1) await Promise.resolve();
 assert.ok(snapshotDraft);
+const accessCallsAfterSnapshot = accessCallCount;
+snapshotListener({ id: "TEST", exists: () => true, data: () => fixture });
+for (let index = 0; index < 8; index += 1) await Promise.resolve();
+assert.equal(accessCallCount, accessCallsAfterSnapshot);
 fixture = snapshotDraft;
 stateIndex = 0;
 const snapshotMarkup = renderToStaticMarkup(React.createElement(testModule.exports.TestContent));
 assert.match(snapshotMarkup, /20 s/);
 cleanup();
-console.log("✓ Admin countdown reads the turn start timestamp from the Firestore snapshot");
+console.log("✓ Admin countdown reads the turn start timestamp and identical snapshots do not repeat draft.access");
+
+for (testRole of ["organizer", "superadmin"]) {
+  fixture = createDraft(10);
+  fixture.turnStartedAt = { toDate: () => new Date(now - 31_000) };
+  stateIndex = 0;
+  effects.length = 0;
+  captureEffects = true;
+  renderToStaticMarkup(React.createElement(testModule.exports.TestContent));
+  captureEffects = false;
+  const autoPickEffect = effects.find((effect) => effect.toString().includes("startInstantAutoPick"));
+  assert.ok(autoPickEffect, "manager room registers the shared instant autopick effect");
+  const callCountBefore = autoPickCalls.length;
+  autoPickEffect();
+  assert.equal(autoPickCalls.length, callCountBefore + 1);
+  const options = autoPickCalls.at(-1);
+  assert.equal(options.draftId, "TEST");
+  assert.equal(options.currentPickIndex, 10);
+  assert.equal(options.turnKey, `TEST-10-${now - 31_000}`);
+  assert.equal(await options.getIdToken(false), "test-token");
+}
+console.log("✓ Expired manager-room turns immediately use the shared autopick trigger for organizers and superadmins");

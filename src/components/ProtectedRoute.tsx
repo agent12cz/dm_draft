@@ -4,10 +4,20 @@ import Link from "next/link";
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/AuthProvider";
+import { canManageDrafts } from "@/lib/roles";
 
-export function ProtectedRoute({ children }: { children: React.ReactNode }) {
+export function ProtectedRoute({
+  children,
+  requiredRole = "superadmin",
+}: {
+  children: React.ReactNode;
+  requiredRole?: "superadmin" | "draft-manager";
+}) {
   const router = useRouter();
-  const { user, profile, loading, isAdmin, signOut } = useAuth();
+  const { user, profile, loading, signOut } = useAuth();
+  const hasAccess = requiredRole === "superadmin"
+    ? profile?.role === "superadmin"
+    : canManageDrafts(profile?.role);
 
   useEffect(() => {
     if (!loading && !user) {
@@ -16,23 +26,27 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }, [loading, router, user]);
 
   useEffect(() => {
-    if (!loading && user && !isAdmin) {
+    if (!loading && user && !hasAccess) {
       router.replace("/join");
     }
-  }, [isAdmin, loading, profile, router, user]);
+  }, [hasAccess, loading, router, user]);
 
   async function handleLogout() {
     await signOut();
     router.replace("/login");
   }
 
-  if (!loading && user && !isAdmin) {
+  if (!loading && user && !hasAccess) {
     return (
       <div className="min-h-screen text-slate-100">
         <div className="mx-auto flex min-h-screen max-w-3xl items-center justify-center px-6 py-16">
           <div className="w-full rounded-[32px] border border-slate-800 bg-slate-900/90 p-8 text-center shadow-2xl shadow-slate-950/60">
             <p className="text-sm font-medium uppercase tracking-[0.28em] text-[#18C964]">Přístup odepřen</p>
-            <h1 className="mt-4 text-3xl font-semibold tracking-tight text-white">Tato stránka je pouze pro administrátory.</h1>
+            <h1 className="mt-4 text-3xl font-semibold tracking-tight text-white">
+              {requiredRole === "superadmin"
+                ? "Tato stránka je pouze pro superadministrátory."
+                : "Tato stránka je pouze pro organizátory a superadministrátory."}
+            </h1>
             <p className="mt-3 text-sm text-slate-400">Přesměrovávám vás na připojení k draftu.</p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
               <Link
@@ -77,7 +91,7 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
     return null;
   }
 
-  if (!isAdmin) {
+  if (!hasAccess) {
     return null;
   }
 

@@ -19,6 +19,13 @@ function jsonResponse(status: number, body: Record<string, unknown>) {
   });
 }
 
+function safeErrorType(error: unknown) {
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof RangeError) return "RangeError";
+  if (error instanceof Error) return "Error";
+  return "Unknown";
+}
+
 export async function POST(request: Request) {
   const { env } = await getCloudflareContext({ async: true });
   const projectId = env.FIREBASE_PROJECT_ID;
@@ -114,7 +121,17 @@ export async function POST(request: Request) {
         ...(process.env.NODE_ENV === "development" ? { diagnostic } : {}),
       });
     }
-    console.error("The Firestore Worker operation failed.");
-    return jsonResponse(502, { status: "failed" });
+    const diagnostic = {
+      source: "operation",
+      operation: (body as Record<string, unknown>).operation === "draft.access"
+        ? "draft.access"
+        : "other",
+      errorType: safeErrorType(error),
+    };
+    console.error("The Firestore Worker operation failed.", diagnostic);
+    return jsonResponse(502, {
+      status: "failed",
+      ...(process.env.NODE_ENV === "development" ? { diagnostic } : {}),
+    });
   }
 }

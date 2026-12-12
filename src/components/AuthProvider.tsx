@@ -4,12 +4,13 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState } from 
 import type { User } from "firebase/auth";
 import { getFirebaseClient } from "@/lib/firebase";
 import { callFirestoreWorker } from "@/lib/firestoreWorker";
+import { canManageDrafts, getSafeUserRole, type UserRole } from "@/lib/roles";
 
 type UserProfile = {
   uid: string;
   displayName: string;
   email: string;
-  role: "admin" | "participant";
+  role: UserRole;
   createdAt?: unknown;
   updatedAt?: unknown;
 };
@@ -19,6 +20,9 @@ type AuthContextValue = {
   profile: UserProfile | null;
   loading: boolean;
   error: string | null;
+  isSuperadmin: boolean;
+  isOrganizer: boolean;
+  canManageDrafts: boolean;
   isAdmin: boolean;
   signIn: (email: string, password: string) => Promise<boolean>;
   signUp: (email: string, password: string, displayName: string) => Promise<boolean>;
@@ -27,14 +31,6 @@ type AuthContextValue = {
 };
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
-
-function getSafeRole(value: unknown): "admin" | "participant" {
-  if (value === "admin") {
-    return "admin";
-  }
-
-  return "participant";
-}
 
 function redirectToLoginWithMessage(message: string) {
   if (typeof window !== "undefined") {
@@ -84,6 +80,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let isMounted = true;
     let unsubscribeAuthListener: (() => void) | undefined;
+    let profileRefreshInterval: number | undefined;
+    let isRefreshingProfile = false;
 
     async function loadProfile(
       nextUser: User,
@@ -114,7 +112,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           uid: nextUser.uid,
           displayName: resolvedDisplayName,
           email: resolvedEmail,
-          role: getSafeRole(profileData.role),
+          role: getSafeUserRole(profileData.role),
           createdAt: profileData.createdAt,
           updatedAt: profileData.updatedAt,
         });
@@ -167,6 +165,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
+    async function refreshProfile(nextUser: User) {
+      if (isRefreshingProfile || isRegisteringRef.current) return;
+      isRefreshingProfile = true;
+
+      try {
+        const profileSnapshot = await callFirestoreWorker<{ profile: Partial<UserProfile> }>(
+          "profile.get",
+        );
+        if (!isMounted) return;
+
+        const profileData = profileSnapshot.profile;
+        setProfile((currentProfile) => currentProfile?.uid === nextUser.uid
+          ? {
+              ...currentProfile,
+              role: getSafeUserRole(profileData.role),
+              displayName: profileData.displayName?.trim() || currentProfile.displayName,
+              email: profileData.email?.trim() || currentProfile.email,
+              updatedAt: profileData.updatedAt,
+            }
+          : currentProfile);
+        setError(null);
+      } catch (refreshError) {
+        if (isMounted) {
+          console.error("PROFILE PERMISSION REFRESH ERROR", refreshError);
+          setError("Nepodařilo se obnovit oprávnění. Serverové kontroly zůstávají aktivní.");
+        }
+      } finally {
+        isRefreshingProfile = false;
+      }
+    }
+
     async function initializeAuth() {
       try {
         const client = await getFirebaseClient();
@@ -176,7 +205,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        unsubscribeAuthListener = authApi.onAuthStateChanged(auth, (nextUser) => {
+        const unsubscribeAuthState = authApi.onAuthStateChanged(auth, (nextUser) => {
           if (!isMounted) {
             return;
           }
@@ -200,6 +229,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
           void loadProfile(nextUser, requestId);
         });
+
+        const refreshCurrentProfile = () => {
+          if (document.visibilityState === "visible" && auth.currentUser) {
+            void refreshProfile(auth.currentUser);
+          }
+        };
+        document.addEventListener("visibilitychange", refreshCurrentProfile);
+        window.addEventListener("focus", refreshCurrentProfile);
+        profileRefreshInterval = window.setInterval(refreshCurrentProfile, 30_000);
+        unsubscribeAuthListener = () => {
+          unsubscribeAuthState();
+          document.removeEventListener("visibilitychange", refreshCurrentProfile);
+          window.removeEventListener("focus", refreshCurrentProfile);
+        };
       } catch (initializationError) {
         console.error("FIREBASE AUTH INIT ERROR", initializationError);
 
@@ -217,6 +260,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => {
       isMounted = false;
       unsubscribeAuthListener?.();
+      if (profileRefreshInterval !== undefined) {
+        window.clearInterval(profileRefreshInterval);
+      }
     };
   }, []);
 
@@ -295,7 +341,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       profile,
       loading,
       error,
-      isAdmin: profile?.role === "admin",
+      isSuperadmin: profile?.role === "superadmin",
+      isOrganizer: profile?.role === "organizer",
+      canManageDrafts: canManageDrafts(profile?.role),
+      isAdmin: profile?.role === "superadmin",
       signIn,
       signUp,
       signOut,

@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createElement, isValidElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime.js";
 import { AuthProvider } from "../src/components/AuthProvider.tsx";
 import { Navbar, NavbarAccountMenu } from "../src/components/Navbar.tsx";
+
+const navbarSource = readFileSync(new URL("../src/components/Navbar.tsx", import.meta.url), "utf8");
+const managerNavigationStart = navbarSource.indexOf("!loading && user && canManageDrafts");
+const boxLinkPosition = navbarSource.indexOf('<Link href="/products"');
+const superadminNavigationStart = navbarSource.indexOf("{isSuperadmin ? (");
+const rankingsLinkPosition = navbarSource.indexOf('<Link href="/rankings"');
+const usersLinkPosition = navbarSource.indexOf('<Link href="/users"');
+assert.ok(managerNavigationStart >= 0 && boxLinkPosition > managerNavigationStart);
+assert.ok(boxLinkPosition < superadminNavigationStart);
+assert.ok(rankingsLinkPosition > boxLinkPosition && rankingsLinkPosition < superadminNavigationStart);
+assert.ok(usersLinkPosition > superadminNavigationStart);
+console.log("✓ Organizers see Boxy and Žebříčky navigation; users remain superadmin-only");
 
 function menu(overrides = {}) {
   return NavbarAccountMenu({
@@ -102,19 +115,19 @@ console.log("✓ Pending authentication never renders the signed-out controls");
   const signedOutHelp = findElement(signedOut, (node) => node.props?.href === "/navod");
   assert.ok(signedOutHelp, "signed-out menu links the manual");
   assert.equal(signedOutHelp.props.target, undefined);
-  assert.match(renderToStaticMarkup(signedOut), /Jak hrát/);
+  assert.match(renderToStaticMarkup(signedOut), /Manuál/);
 
   for (const overrides of [{ userLabel: "Hráč" }, { loading: true }]) {
     const html = renderToStaticMarkup(menu(overrides));
     assert.match(html, /href="\/navod"/);
-    assert.match(html, /Jak hrát/);
+    assert.match(html, /Manuál/);
   }
 
   const inDraftRoom = menu({ userLabel: "Hráč", helpOpensInNewTab: true });
   const roomHelp = findElement(inDraftRoom, (node) => node.props?.href === "/navod");
   assert.equal(roomHelp.props.target, "_blank");
   assert.equal(roomHelp.props.rel, "noopener noreferrer");
-  console.log("✓ The Jak hrát manual link is always visible and opens in a new tab inside draft rooms");
+  console.log("✓ The Manuál link is always visible and opens in a new tab inside draft rooms");
 }
 
 console.log("\nALL NAVBAR RENDERING TESTS PASSED!");

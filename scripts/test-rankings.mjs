@@ -276,4 +276,70 @@ console.log("Running rankings logic unit tests...");
   console.log("✓ Test 5: customRankingsByProductKey resolution passed");
 }
 
+{
+  const oilersId = "edmonton-oilers";
+  const avalancheId = "colorado-avalanche";
+  const ownOrder = [
+    oilersId,
+    avalancheId,
+    ...defaultDraftItems.map((team) => team.id).filter((id) => id !== oilersId && id !== avalancheId),
+  ];
+  const defaultOrder = [
+    avalancheId,
+    oilersId,
+    ...defaultDraftItems.map((team) => team.id).filter((id) => id !== oilersId && id !== avalancheId),
+  ];
+  const ranking = calculateCombinedTeamRanking(
+    [
+      { productId: "box-owned", productName: "Owned Box", productSeason: "2026/27", boxCount: 1, boxPrice: 1 },
+      { productId: "box-default", productName: "Default Box", productSeason: "2026/27", boxCount: 1, boxPrice: 1 },
+    ],
+    defaultDraftItems,
+    { [createSportRankingKey("NHL", "Default Box", "2026/27")]: defaultOrder },
+    { "box-owned": ownOrder },
+  );
+  const oilers = ranking.find((team) => team.teamId === oilersId);
+  const avalanche = ranking.find((team) => team.teamId === avalancheId);
+  assert.deepEqual(oilers.individualRanks.map(({ rank }) => rank), [1, 2]);
+  assert.deepEqual(avalanche.individualRanks.map(({ rank }) => rank), [2, 1]);
+  assert.equal(oilers.score, 1.5);
+  assert.equal(avalanche.score, 1.5);
+  console.log("✓ Per-box organizer rankings override defaults and combine with default box rankings");
+}
+
+{
+  const teams = getTeamsForSport("NHL");
+  const ownerOrder = teams.map((team) => team.id).reverse();
+  const firstDraftOrder = calculateCombinedTeamRanking(
+    [{
+      productId: "snapshot-box",
+      productName: "Snapshot Box",
+      productSeason: "2026/27",
+      boxCount: 1,
+      boxPrice: 1,
+    }],
+    teams,
+    {},
+    { "snapshot-box": ownerOrder },
+  ).map((team) => team.teamId);
+  const laterDefaultOrder = [...teams].map((team) => team.id);
+  const laterOwnerOrder = [...ownerOrder].reverse();
+  const existingDraftOrder = calculateCombinedTeamRanking(
+    [{
+      productId: "snapshot-box",
+      productName: "Snapshot Box",
+      productSeason: "2026/27",
+      boxCount: 1,
+      boxPrice: 1,
+      teamOrder: firstDraftOrder,
+    }],
+    teams,
+    { [createSportRankingKey("NHL", "Snapshot Box", "2026/27")]: laterDefaultOrder },
+    { "snapshot-box": laterOwnerOrder },
+  ).map((team) => team.teamId);
+
+  assert.deepEqual(existingDraftOrder, firstDraftOrder);
+  console.log("✓ Draft ranking snapshots remain unchanged after later default and organizer edits");
+}
+
 console.log("\nALL RANKINGS TESTS PASSED SUCCESSFULLY! ✨");

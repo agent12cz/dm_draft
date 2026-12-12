@@ -5,12 +5,13 @@ import type { User } from "firebase/auth";
 import type { Timestamp } from "firebase/firestore";
 import { getFirebaseClient } from "@/lib/firebase";
 import { callFirestoreWorker, getDraftPrivateAccess } from "@/lib/firestoreWorker";
+import { getUserRole, type UserRole } from "@/lib/roles";
 
 type DraftChatProps = {
   draftId?: string | null;
   draftCode?: string | null;
   currentUser: User | null;
-  currentUserRole: "admin" | "participant" | null;
+  currentUserRole: UserRole | null;
   className?: string;
   isEmbedded?: boolean;
 };
@@ -56,7 +57,7 @@ export function DraftChat({ draftId, draftCode, currentUser, currentUserRole, cl
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const followLatestRef = useRef(true);
 
-  const isAdmin = currentUserRole === "admin";
+  const isAdmin = getUserRole(currentUserRole) === "superadmin";
   const isAuthorized = Boolean(currentUser && (isAdmin || isParticipantAssigned));
 
   useEffect(() => {

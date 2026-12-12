@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Navbar } from "@/components/Navbar";
 import { PageContainer } from "@/components/PageContainer";
 import { PrimaryButton } from "@/components/PrimaryButton";
@@ -52,6 +52,11 @@ const statusLabels: Record<string, string> = {
 };
 
 function getSortValue(value: unknown) {
+  if (typeof value === "string") {
+    const timestamp = Date.parse(value);
+    return Number.isNaN(timestamp) ? 0 : timestamp;
+  }
+
   if (!value || typeof value !== "object") {
     return 0;
   }
@@ -68,6 +73,11 @@ function getSortValue(value: unknown) {
 }
 
 function formatDate(value: unknown) {
+  if (typeof value === "string") {
+    const timestamp = Date.parse(value);
+    return Number.isNaN(timestamp) ? "—" : new Date(timestamp).toLocaleString("cs-CZ");
+  }
+
   if (!value || typeof value !== "object") {
     return "—";
   }
@@ -115,65 +125,70 @@ function getCurrentPickLabel(draft: DraftDocument) {
 
 function HomeContent() {
   const router = useRouter();
-  const { user } = useAuth();
+  const { user, isSuperadmin } = useAuth();
   const [drafts, setDrafts] = useState<DraftDocument[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [duplicatingDraftId, setDuplicatingDraftId] = useState<string | null>(null);
   const [deletingDraftId, setDeletingDraftId] = useState<string | null>(null);
   const [draftToDelete, setDraftToDelete] = useState<DraftDocument | null>(null);
 
+  const fetchDrafts = useCallback(async () => {
+    const result = await callFirestoreWorker<{ drafts: DraftDocument[] }>("draft.list");
+    if (!Array.isArray(result.drafts)) {
+      throw new Error("Server vrátil neplatný seznam draftů.");
+    }
+    return result.drafts.sort(
+      (left, right) =>
+        getSortValue(right.updatedAt ?? right.createdAt) -
+        getSortValue(left.updatedAt ?? left.createdAt),
+    );
+  }, []);
+
+  const loadDrafts = useCallback(async () => {
+    try {
+      const nextDrafts = await fetchDrafts();
+      setDrafts(nextDrafts);
+      setError(null);
+    } catch (loadError) {
+      console.error(loadError);
+      setError("Nepodařilo se načíst drafty z Firestore.");
+    } finally {
+      setIsLoading(false);
+    }
+  }, [fetchDrafts]);
+
+  async function handleRefreshDrafts() {
+    setIsRefreshing(true);
+    try {
+      await loadDrafts();
+    } finally {
+      setIsRefreshing(false);
+    }
+  }
+
   useEffect(() => {
-    let isMounted = true;
-    let unsubscribe: (() => void) | null = null;
-
-    void (async () => {
-      try {
-        const { db, firestoreApi } = await getFirebaseClient();
-        if (!isMounted) {
-          return;
+    let active = true;
+    void fetchDrafts()
+      .then((nextDrafts) => {
+        if (active) {
+          setDrafts(nextDrafts);
+          setError(null);
         }
-
-        unsubscribe = firestoreApi.onSnapshot(
-          firestoreApi.collection(db, "publicDrafts"),
-          (snapshot) => {
-            if (!isMounted) {
-              return;
-            }
-
-            const nextDrafts = snapshot.docs
-              .map((document) => ({
-                id: document.id,
-                ...(document.data() as Omit<DraftDocument, "id">),
-              }))
-              .sort((left, right) => getSortValue(right.updatedAt ?? right.createdAt) - getSortValue(left.updatedAt ?? left.createdAt));
-
-            setDrafts(nextDrafts);
-            setError(null);
-            setIsLoading(false);
-          },
-          (loadError) => {
-            console.error(loadError);
-            if (isMounted) {
-              setError("Nepodařilo se načíst drafty z Firestore.");
-              setIsLoading(false);
-            }
-          },
-        );
-      } catch (initError) {
-        console.error(initError);
-        if (isMounted) {
-          setError("Nepodařilo se načíst drafty z Firestore.");
-          setIsLoading(false);
-        }
-      }
-    })();
+      })
+      .catch((loadError: unknown) => {
+        console.error(loadError);
+        if (active) setError("Nepodařilo se načíst drafty z Firestore.");
+      })
+      .finally(() => {
+        if (active) setIsLoading(false);
+      });
 
     return () => {
-      isMounted = false;
-      unsubscribe?.();
+      active = false;
     };
-  }, []);
+  }, [fetchDrafts]);
 
   const activeDrafts = useMemo(
     () => drafts.filter((draft) => draft.status === "waiting" || draft.status === "drafting" || draft.status === "paused"),
@@ -253,6 +268,9 @@ function HomeContent() {
 
     try {
       await callFirestoreWorker("draft.delete", { draftId: draftToDelete.id });
+      setDrafts((currentDrafts) =>
+        currentDrafts.filter((draft) => draft.id !== draftToDelete.id),
+      );
       setDraftToDelete(null);
     } catch (deleteError) {
       console.error(deleteError);
@@ -290,8 +308,20 @@ function HomeContent() {
         <div className="mt-8 grid gap-6 xl:grid-cols-[1.3fr_0.7fr]">
           <section className="min-w-0 space-y-5">
             <div className="flex items-center justify-between">
-              <h2 className="text-2xl font-semibold text-white">Moje drafty</h2>
-              <span className="text-sm text-slate-400">{drafts.length} záznamů</span>
+              <h2 className="text-2xl font-semibold text-white">
+                {isSuperadmin ? "Všechny drafty" : "Moje drafty"}
+              </h2>
+              <div className="flex items-center gap-3">
+                <span className="text-sm text-slate-400">{drafts.length} záznamů</span>
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshDrafts()}
+                  disabled={isLoading || isRefreshing}
+                  className="rounded-xl border border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-300 transition hover:border-[#18C964]/40 hover:text-white disabled:cursor-wait disabled:opacity-50"
+                >
+                  {isLoading || isRefreshing ? "Načítám…" : "Obnovit"}
+                </button>
+              </div>
             </div>
 
             {isLoading ? (
@@ -547,7 +577,7 @@ function HomeContent() {
 
 export default function Home() {
   return (
-    <AuthGuard>
+    <AuthGuard requiredRole="draft-manager">
       <HomeContent />
     </AuthGuard>
   );

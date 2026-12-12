@@ -8,6 +8,7 @@ import { PageContainer } from "@/components/PageContainer";
 import { Card } from "@/components/Card";
 import { useAuth } from "@/components/AuthProvider";
 import { getAuthRedirect } from "@/lib/authRedirect";
+import { canManageDrafts } from "@/lib/roles";
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -34,7 +35,7 @@ export default function RegisterPage() {
       return;
     }
 
-    if (profile?.role === "admin") {
+    if (canManageDrafts(profile?.role)) {
       router.replace("/");
       return;
     }

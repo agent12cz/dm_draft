@@ -1,7 +1,7 @@
 import { getFirebaseClient } from "@/lib/firebase";
 
 export type DraftPrivateAccess = {
-  role: "owner" | "admin" | "participant" | "none";
+  role: "owner" | "superadmin" | "participant" | "none";
   authorized: boolean;
   participantIndex: number | null;
   participants: Array<Record<string, unknown>>;

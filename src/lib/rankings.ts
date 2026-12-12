@@ -2,10 +2,12 @@ import { defaultDraftItems, type DraftItem } from "./snakeDraft";
 import type { ProductSport } from "./products";
 
 export type TeamRankingRecord = {
-  id: string; // Document ID, equal to productKey
+  id: string;
   series: string; // e.g. "Series One"
   season: string; // e.g. "2026/27"
-  productKey: string; // Unique key combining series and season
+  productKey: string; // Unique key combining sport, series and season
+  productId?: string;
+  source?: "default" | "organizer";
   sport?: ProductSport;
   teamOrder: string[]; // All team IDs in order of attractiveness (index 0 = rank 1)
   createdAt?: unknown;
@@ -123,6 +125,7 @@ export function calculateCombinedTeamRanking(
   boxes: BoxSelection[],
   allTeams: DraftItem[] = defaultDraftItems,
   customRankingsByProductKey: Record<string, string[]> = {},
+  customRankingsByProductId: Record<string, string[]> = {},
 ): CalculatedTeamRank[] {
   // Filter boxes that have positive count
   const validBoxes = boxes.filter((box) => box.boxCount > 0);
@@ -148,7 +151,8 @@ export function calculateCombinedTeamRanking(
     const productKey = createProductKey(box.productName, box.productSeason);
     const sport = box.sport ?? "NHL";
     const sportRankingKey = createSportRankingKey(sport, box.productName, box.productSeason);
-    const savedRanking = customRankingsByProductKey[sportRankingKey] ??
+    const savedRanking = customRankingsByProductId[box.productId ?? ""] ??
+      customRankingsByProductKey[sportRankingKey] ??
       (sport === "NHL" ? customRankingsByProductKey[productKey] : undefined);
     const order =
       box.teamOrder && box.teamOrder.length > 0
