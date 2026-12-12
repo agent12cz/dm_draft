@@ -15,6 +15,7 @@ import { getTurnKey } from "@/lib/turnCountdown";
 import AuthGuard from "@/app/auth-guard";
 import { useAuth } from "@/components/AuthProvider";
 import { DraftChat } from "@/components/DraftChat";
+import { DraftOrderStrip } from "@/components/DraftOrderStrip";
 import { animateParticipantDraw, drawParticipantOrder, ParticipantDrawError } from "@/lib/participantDraw";
 import { startDraft, StartDraftError } from "@/lib/startDraft";
 import { commitParticipantUpdate, ParticipantUpdateConflict } from "@/lib/participantUpdate";
@@ -1776,6 +1777,14 @@ function DraftDetailPageContent() {
             />
           </Card>
           </div>
+
+          <DraftOrderStrip
+            participants={draft.participants}
+            pickOrder={draft.pickOrder}
+            currentPickIndex={draft.currentPickIndex}
+            status={draft.status}
+            isCompleted={draft.status === "completed" || availableItems.length === 0}
+          />
 
           <Card className="space-y-4 !p-4 sm:!p-5">
             <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">

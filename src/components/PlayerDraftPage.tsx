@@ -16,6 +16,7 @@ import { usePlayerSounds } from "@/lib/playerSounds";
 import { useAuth } from "@/components/AuthProvider";
 import { getUserRole } from "@/lib/roles";
 import { DraftChat } from "@/components/DraftChat";
+import { DraftOrderStrip } from "@/components/DraftOrderStrip";
 import { PickAnnouncement } from "@/components/PickAnnouncement";
 import { PickHistoryTracker, type PickAnnouncement as PickEvent } from "@/lib/pickAnnouncements";
 import { getTeamNameLines } from "@/lib/nhlTeamNames";
@@ -577,7 +578,7 @@ export default function PlayerDraftPage() {
     draft && user && currentTurnKey ? {
       scope: `${draft.id}:${user.uid}`,
       key: `${draft.id}-${draft.currentPickIndex}`,
-      ownTurn: isCurrentUserTurn && !isCompleted && !isSubmittingPick && !isTurnExpired,
+      ownTurn: isCurrentUserTurn && !isCompleted && !isSubmittingPick,
       enabled: soundEnabled,
       startedAt: turnStartedAtMs,
       durationSeconds: draft.turnDurationSeconds,
@@ -1258,6 +1259,14 @@ export default function PlayerDraftPage() {
               )}
             </div>
           </div>
+
+          <DraftOrderStrip
+            participants={draft.participants}
+            pickOrder={draft.pickOrder}
+            currentPickIndex={draft.currentPickIndex}
+            status={draft.status}
+            isCompleted={isCompleted}
+          />
 
           {/* Product / Box Info sub-banner */}
           {draft.productName ? (

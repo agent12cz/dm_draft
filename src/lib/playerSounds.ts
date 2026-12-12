@@ -60,8 +60,10 @@ export class PlayerSoundController {
     const deadline = turn.startedAt !== null && turn.durationSeconds !== null
       ? turn.startedAt + turn.durationSeconds * 1000
       : null;
+    const second = turn.secondsLeft;
+    const zeroCountdown = second === 0 && turn.durationSeconds !== null;
     if (!turn.ownTurn || !turn.enabled || !this.audio.running() ||
-      (deadline !== null && deadline <= this.now())) {
+      (deadline !== null && deadline <= this.now() && !zeroCountdown)) {
       this.stop();
       return;
     }
@@ -74,7 +76,12 @@ export class PlayerSoundController {
         }
       }
     }
-    const second = turn.secondsLeft;
+    if (zeroCountdown && !this.countdownBeeps.has(0)) {
+      this.countdownBeeps.add(0);
+      this.tones.push({
+        stop: this.audio.tone(0, 520, 0.22),
+      });
+    }
     if (second !== null && second >= 1 && second <= 5 && !this.countdownBeeps.has(second)) {
       this.countdownBeeps.add(second);
       this.tones.push({
@@ -207,7 +214,11 @@ export function usePlayerSounds(turn: SoundTurn | null, setEnabled: (enabled: bo
       reportError(failure);
     }
     if (!ownTurn || startedAt === null || durationSeconds === null) return;
-    const timeout = window.setTimeout(stop, Math.max(0, startedAt + durationSeconds * 1000 - Date.now()));
+    const soundTail = secondsLeft === 0 ? 250 : 0;
+    const timeout = window.setTimeout(
+      stop,
+      Math.max(0, startedAt + durationSeconds * 1000 - Date.now()) + soundTail,
+    );
     return () => window.clearTimeout(timeout);
   }, [scope, key, ownTurn, enabled, startedAt, durationSeconds, secondsLeft, ready, reportError, stop]);
 
