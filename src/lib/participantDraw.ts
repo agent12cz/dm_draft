@@ -1,12 +1,15 @@
-import type { Firestore, DocumentReference, DocumentData, Transaction } from "firebase/firestore";
 import { callFirestoreWorker } from "@/lib/firestoreWorker";
 
 type Participant = { id: string };
 
-type DrawFirestore = {
-  doc: (db: Firestore, collection: string, id: string) => DocumentReference<DocumentData>;
-  runTransaction: <T>(db: Firestore, update: (transaction: Transaction) => Promise<T>) => Promise<T>;
-  serverTimestamp: () => unknown;
+export const PARTICIPANT_DRAW_SHUFFLE_MS = 6000;
+export const PARTICIPANT_DRAW_REVEAL_MS = 800;
+export const PARTICIPANT_DRAW_RESULT_MS = 5000;
+
+export type ParticipantDrawTimeline = {
+  phase: "shuffle" | "reveal" | "result" | "complete";
+  revealedCount: number;
+  highlightedIndex: number | null;
 };
 
 export class ParticipantDrawError extends Error {
@@ -15,50 +18,41 @@ export class ParticipantDrawError extends Error {
   }
 }
 
-export function animateParticipantDraw(onFrame: (frame: number) => void, onComplete: () => void): () => void {
-  const startedAt = Date.now();
-  let step = 0;
-  let timer: ReturnType<typeof setTimeout>;
-  const tick = () => {
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= 5000) {
-      onComplete();
-      return;
-    }
-    onFrame(++step);
-    timer = setTimeout(tick, Math.min(80 + elapsed / 10, 5000 - elapsed));
-  };
-  timer = setTimeout(tick, 80);
-  return () => clearTimeout(timer);
-}
-
-function randomIndex(max: number): number {
-  const range = 0x100000000;
-  const limit = range - (range % max);
-  const value = new Uint32Array(1);
-  do {
-    crypto.getRandomValues(value);
-  } while (value[0] >= limit);
-  return value[0] % max;
-}
-
-export async function drawParticipantOrder<T extends Participant>(
-  _db: Firestore,
-  _firestoreApi: DrawFirestore,
-  draftId: string,
-  participants: T[],
-  normalize: (participant: T, index: number) => T,
-): Promise<void> {
-  const order = participants.map((_, index) => index);
-  for (let index = order.length - 1; index > 0; index -= 1) {
-    const selected = randomIndex(index + 1);
-    [order[index], order[selected]] = [order[selected], order[index]];
+export function getParticipantDrawTimeline(elapsedMs: number, participantCount: number): ParticipantDrawTimeline {
+  if (elapsedMs < PARTICIPANT_DRAW_SHUFFLE_MS) {
+    return { phase: "shuffle", revealedCount: 0, highlightedIndex: null };
   }
-  const initialIds = participants.map((participant) => participant.id);
-  const normalized = participants.map(normalize);
+
+  const revealElapsed = elapsedMs - PARTICIPANT_DRAW_SHUFFLE_MS;
+  const revealDuration = participantCount * PARTICIPANT_DRAW_REVEAL_MS;
+  if (revealElapsed < revealDuration) {
+    const revealStep = Math.floor(revealElapsed / PARTICIPANT_DRAW_REVEAL_MS);
+    return {
+      phase: "reveal",
+      revealedCount: revealStep + 1,
+      highlightedIndex: participantCount - revealStep - 1,
+    };
+  }
+
+  if (revealElapsed < revealDuration + PARTICIPANT_DRAW_RESULT_MS) {
+    return { phase: "result", revealedCount: participantCount, highlightedIndex: null };
+  }
+
+  return { phase: "complete", revealedCount: participantCount, highlightedIndex: null };
+}
+
+export function getShufflingParticipants<T>(participants: readonly T[], elapsedMs: number) {
+  if (participants.length < 2) return [...participants];
+  const offset = Math.floor(elapsedMs / 120) % participants.length;
+  return [...participants.slice(offset), ...participants.slice(0, offset)];
+}
+
+export async function drawParticipantOrder(
+  draftId: string,
+  participants: readonly Participant[],
+) {
   await callFirestoreWorker("draft.draw", {
     draftId,
-    expectedParticipantIds: initialIds,
-    participants: order.map((index) => normalized[index]),
+    expectedParticipantIds: participants.map((participant) => participant.id),
   });
 }

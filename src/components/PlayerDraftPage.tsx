@@ -12,11 +12,13 @@ import { defaultDraftItems, normalizeDraftItem } from "@/lib/snakeDraft";
 import { ensureAllTeamsInOrder } from "@/lib/rankings";
 import { getTimeLeftForTurn, getTurnKey, type TurnCountdown } from "@/lib/turnCountdown";
 import { startInstantAutoPick } from "@/lib/instantAutoPick";
+import { DRAFT_PRESENCE_HEARTBEAT_MS } from "@/lib/draftPresence";
 import { usePlayerSounds } from "@/lib/playerSounds";
 import { useAuth } from "@/components/AuthProvider";
 import { getUserRole } from "@/lib/roles";
 import { DraftChat } from "@/components/DraftChat";
 import { DraftOrderStrip } from "@/components/DraftOrderStrip";
+import { ParticipantDrawReveal } from "@/components/ParticipantDrawReveal";
 import { PickAnnouncement } from "@/components/PickAnnouncement";
 import { PickHistoryTracker, type PickAnnouncement as PickEvent } from "@/lib/pickAnnouncements";
 import { getTeamNameLines } from "@/lib/nhlTeamNames";
@@ -86,6 +88,7 @@ type Draft = {
   history: DraftHistoryItem[];
   turnDurationSeconds: number | null;
   turnStartedAt?: { toDate: () => Date } | null;
+  participantDrawStartedAt?: { toDate: () => Date } | null;
   boxes?: DraftBox[];
   teamRanking?: string[];
   teamRankingLocked?: boolean;
@@ -191,6 +194,9 @@ export default function PlayerDraftPage() {
   const currentTurnKey = draft
     ? getTurnKey(draft.id, draft.currentPickIndex, turnStartedAtMs)
     : null;
+  const participantDrawStartedAtMs = draft?.participantDrawStartedAt?.toDate
+    ? draft.participantDrawStartedAt.toDate().getTime()
+    : null;
   const timeLeft = getTimeLeftForTurn(turnCountdown, currentTurnKey);
   const draftStatus = draft?.status;
   const turnDurationSeconds = draft?.turnDurationSeconds;
@@ -245,6 +251,11 @@ export default function PlayerDraftPage() {
               && turnStartedAtValue !== null
               && "toDate" in turnStartedAtValue
               && typeof (turnStartedAtValue as { toDate?: unknown }).toDate === "function";
+            const participantDrawStartedAtValue = data.participantDrawStartedAt;
+            const hasParticipantDrawStartedAt = typeof participantDrawStartedAtValue === "object"
+              && participantDrawStartedAtValue !== null
+              && "toDate" in participantDrawStartedAtValue
+              && typeof (participantDrawStartedAtValue as { toDate?: unknown }).toDate === "function";
             const observedTurn = getTurnKey(
               snapshot.id,
               Number(data.currentPickIndex ?? 0),
@@ -288,6 +299,9 @@ export default function PlayerDraftPage() {
               history: (data.history ?? []) as DraftHistoryItem[],
               turnDurationSeconds: data.turnDurationSeconds === null ? null : Number(data.turnDurationSeconds ?? 15),
               turnStartedAt: hasToDate ? (turnStartedAtValue as Timestamp) : null,
+              participantDrawStartedAt: hasParticipantDrawStartedAt
+                ? participantDrawStartedAtValue as Timestamp
+                : null,
               boxes: (data.boxes ?? []) as DraftBox[],
               teamRanking: Array.isArray(data.teamRanking) ? (data.teamRanking as string[]) : undefined,
               teamRankingLocked: Boolean(data.teamRankingLocked || (data.status && data.status !== "waiting")),
@@ -547,6 +561,61 @@ export default function PlayerDraftPage() {
   );
   const currentUserParticipant = currentUserParticipants[0] ?? null;
   const accessMessage = user && draft && !hasPlayAccess ? "Nejste účastníkem tohoto draftu." : null;
+
+  useEffect(() => {
+    const draftId = draft?.id;
+    const userId = user?.uid;
+    if (!draftId || !userId || !participantAssigned) return;
+
+    let active = true;
+    let requestInFlight = false;
+    const heartbeatKey = `dm-draft-presence:${draftId}:${userId}`;
+
+    const sendHeartbeat = async () => {
+      if (!active || requestInFlight) return;
+      requestInFlight = true;
+
+      const writePresence = async () => {
+        if (!active) return;
+        try {
+          const lastHeartbeat = Number(window.localStorage.getItem(heartbeatKey) ?? 0);
+          if (Date.now() - lastHeartbeat < DRAFT_PRESENCE_HEARTBEAT_MS - 10_000) return;
+          window.localStorage.setItem(heartbeatKey, String(Date.now()));
+        } catch {}
+        await callFirestoreWorker("draft.presence", { draftId });
+      };
+
+      try {
+        if (navigator.locks?.request) {
+          await navigator.locks.request(heartbeatKey, { ifAvailable: true }, async (lock) => {
+            if (lock) await writePresence();
+          });
+        } else {
+          await writePresence();
+        }
+      } catch {
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    void sendHeartbeat();
+    const intervalId = window.setInterval(() => void sendHeartbeat(), DRAFT_PRESENCE_HEARTBEAT_MS);
+    const handleOnline = () => void sendHeartbeat();
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") void sendHeartbeat();
+    };
+    window.addEventListener("online", handleOnline);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener("online", handleOnline);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [draft?.id, participantAssigned, user?.uid]);
+
   const isCurrentUserTurn = Boolean(
     user &&
       draft &&
@@ -985,6 +1054,10 @@ export default function PlayerDraftPage() {
   return (
     <div className="min-h-screen text-slate-100">
       <Navbar helpOpensInNewTab />
+      <ParticipantDrawReveal
+        participants={draft.participants}
+        startedAtMs={participantDrawStartedAtMs}
+      />
 
       {pickAnnouncements[0]?.scope === `${draft.id}:${user?.uid}` && hasPlayAccess ? (
         <PickAnnouncement key={pickAnnouncements[0].id} event={pickAnnouncements[0]} onComplete={finishPickAnnouncement} />

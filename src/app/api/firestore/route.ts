@@ -81,6 +81,15 @@ export async function POST(request: Request) {
     return jsonResponse(429, { status: "rate-limited" });
   }
 
+  const operationBody = body as Record<string, unknown>;
+  if (
+    operationBody.operation === "draft.presence" &&
+    typeof operationBody.draftId === "string" &&
+    !consumeRateLimit(`draft-presence:${actor.uid}:${operationBody.draftId}`, 1, 60_000)
+  ) {
+    return jsonResponse(429, { status: "rate-limited" });
+  }
+
   try {
     const result = await executeFirestoreSecurityOperation(
       {

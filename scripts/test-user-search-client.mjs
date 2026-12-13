@@ -134,6 +134,7 @@ const page = load("../src/app/draft/[code]/page.tsx", {
   "@/components/Card": { Card: container },
   "@/components/PageContainer": { PageContainer: container },
   "@/components/DraftChat": { DraftChat: () => null },
+  "@/components/ParticipantDrawReveal": { ParticipantDrawReveal: () => null },
   "@/app/auth-guard": { __esModule: true, default: container },
   "@/lib/firestoreWorker": {
     callFirestoreWorker: callWorker,
@@ -184,13 +185,13 @@ async function executeSearch() {
   return cleanup;
 }
 state[0] = fixture;
-state[1] = false;
-state[3] = [""];
-state[12] = "da";
-state[14] = 0;
+state[3] = false;
+state[5] = [""];
+state[14] = "da";
+state[16] = 0;
 let cleanup = await executeSearch();
 assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), { operation: "draft.search-users", payload: { draftId: "HM85L", prefix: "da" } });
-assert.equal(state[13][0].uid, "dan");
+assert.equal(state[15][0].uid, "dan");
 const candidate = find(render(), (node) => node.type === "button" && node.key === "dan");
 assert.ok(candidate);
 candidate.props.onClick();
@@ -205,8 +206,8 @@ assert.equal(assignment.payload.options.waiting, true);
 cleanup();
 console.log("✓ Search uses the draft ID and prefix; assigning a UID-only result uses the guarded Worker update");
 
-state[12] = "da";
-state[14] = 0;
+state[14] = "da";
+state[16] = 0;
 searchFailure = new Error("K této operaci nemáte oprávnění.");
 cleanup = await executeSearch();
 const failedMarkup = renderToStaticMarkup(render());
@@ -222,13 +223,13 @@ searchResponse = new Promise((resolve) => { resolveOld = resolve; });
 cleanup = searchEffect();
 const oldSearch = timers[0].callback();
 cleanup();
-state[12] = "new";
+state[14] = "new";
 searchResponse = { users: [{ uid: "new", displayName: "New" }] };
 const nextCleanup = await executeSearch();
 resolveOld({ users: [{ uid: "old", displayName: "Old" }] });
 await oldSearch;
-assert.equal(state[13][0].uid, "new");
-assert.equal(state[20], false);
+assert.equal(state[15][0].uid, "new");
+assert.equal(state[22], false);
 nextCleanup();
 console.log("✓ Late responses cannot overwrite a newer search");
 
@@ -236,15 +237,15 @@ state[0] = {
   ...fixture,
   participants: [{ ...fixture.participants[0], name: "Guest", status: "pending-registration" }],
 };
-state[16] = ["slot"];
+state[18] = ["slot"];
 const createInvitation = find(render(), (node) =>
   node.type === "button" && node.props.children === "Vytvořit pozvánku (1)",
 );
 assert.ok(createInvitation);
 createInvitation.props.onClick();
 for (let index = 0; index < 30; index++) await Promise.resolve();
-assert.equal(state[17], `https://draft.example.test/invite#${invitationToken}`);
-assert.equal(copiedInvitationLink, state[17]);
+assert.equal(state[19], `https://draft.example.test/invite#${invitationToken}`);
+assert.equal(copiedInvitationLink, state[19]);
 const invitationUrl = new URL(copiedInvitationLink);
 assert.equal(invitationUrl.pathname, "/invite");
 assert.equal(invitationUrl.search, "");
@@ -282,9 +283,9 @@ assert.equal(state[0].participantSnapshot, rawParticipants);
 assert.equal(state[0].participants[0].name, "Účastník 1");
 assert.equal(state[0].participants[0].pickCount, 0);
 assert.equal(state[0].participantSnapshot, rawParticipants);
-state[12] = "da";
-state[13] = [{ uid: "dan", displayName: "Dan" }];
-state[14] = 0;
+state[14] = "da";
+state[15] = [{ uid: "dan", displayName: "Dan" }];
+state[16] = 0;
 const snapshotCandidate = find(render(), (node) => node.type === "button" && node.key === "dan");
 assert.ok(snapshotCandidate);
 snapshotCandidate.props.onClick();

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
-import { animateParticipantDraw } from "../src/lib/participantDraw.ts";
+import {
+  getParticipantDrawTimeline,
+  getShufflingParticipants,
+} from "../src/lib/participantDraw.ts";
+import { shuffleParticipantIndexes } from "../workers/firestore.ts";
 
 function parseSource(path, kind = ts.ScriptKind.TS) {
   const text = readFileSync(new URL(path, import.meta.url), "utf8");
@@ -50,9 +54,31 @@ assert.equal(drawCall.arguments[0].getText(drawSource), '"draft.draw"');
 assert.deepEqual(propertyNames(drawCall.arguments[1]), [
   "draftId",
   "expectedParticipantIds",
-  "participants",
 ]);
-assert.match(drawCall.arguments[1].getText(drawSource), /order\.map/);
+assert.match(drawCall.arguments[1].getText(drawSource), /participants\.map/);
+assert.doesNotMatch(findFunction(drawSource, "drawParticipantOrder").getText(drawSource), /crypto\.getRandomValues|Math\.random/);
+
+const allFourPositionOrders = new Set();
+for (let first = 0; first < 4; first += 1) {
+  for (let second = 0; second < 3; second += 1) {
+    for (let third = 0; third < 2; third += 1) {
+      const choices = [first, second, third];
+      let choiceIndex = 0;
+      allFourPositionOrders.add(shuffleParticipantIndexes(4, () => choices[choiceIndex++]).join(","));
+    }
+  }
+}
+assert.equal(allFourPositionOrders.size, 24);
+
+const randomSamples = [0xffff_ffff, 5, 2];
+let randomSampleIndex = 0;
+assert.deepEqual(
+  shuffleParticipantIndexes(3, () => randomSamples[randomSampleIndex++]),
+  [1, 0, 2],
+);
+assert.equal(randomSampleIndex, 3, "out-of-range uint32 values are rejected instead of modulo-biased");
+assert.throws(() => shuffleParticipantIndexes(-1), RangeError);
+console.log("✓ Server Fisher–Yates produces all 24 four-position permutations; CSPRNG rejection sampling avoids modulo bias");
 
 const startSource = parseSource("../src/lib/startDraft.ts");
 const startCall = findWorkerCall(startSource, findFunction(startSource, "startDraft"));
@@ -105,38 +131,25 @@ assert.ok(findFunction(pageSource, "shuffleParticipants").getText(pageSource).in
 assert.ok(pageSource.text.includes("await startDraft("));
 console.log("✓ Organizer page mutations route through guarded helpers instead of direct client writes");
 
-const originalNow = Date.now;
-const originalSetTimeout = globalThis.setTimeout;
-const originalClearTimeout = globalThis.clearTimeout;
-try {
-  let clock = 0;
-  let pending;
-  const intervals = [];
-  Date.now = () => clock;
-  globalThis.setTimeout = (callback, delay) => {
-    intervals.push(delay);
-    pending = { callback, at: clock + delay };
-    return 1;
-  };
-  globalThis.clearTimeout = () => { pending = undefined; };
-  const frames = [];
-  let completed = false;
-  animateParticipantDraw((frame) => frames.push(frame), () => { completed = true; });
-  while (pending) {
-    const current = pending;
-    pending = undefined;
-    clock = current.at;
-    current.callback();
-  }
-  assert.equal(clock, 5000);
-  assert.ok(completed && frames.length > 5);
-  assert.ok(intervals[3] > intervals[0]);
-  const cancel = animateParticipantDraw(() => assert.fail("Cancelled frame"), () => assert.fail("Cancelled completion"));
-  cancel();
-  assert.equal(pending, undefined);
-  console.log("✓ Participant draw animation slows down, completes after five seconds and cancels cleanly");
-} finally {
-  Date.now = originalNow;
-  globalThis.setTimeout = originalSetTimeout;
-  globalThis.clearTimeout = originalClearTimeout;
-}
+const participantCount = 4;
+assert.equal(getParticipantDrawTimeline(5999, participantCount).phase, "shuffle");
+assert.deepEqual(getParticipantDrawTimeline(6000, participantCount), {
+  phase: "reveal",
+  revealedCount: 1,
+  highlightedIndex: 3,
+});
+assert.deepEqual(getParticipantDrawTimeline(6800, participantCount), {
+  phase: "reveal",
+  revealedCount: 2,
+  highlightedIndex: 2,
+});
+assert.deepEqual(getParticipantDrawTimeline(8400, participantCount), {
+  phase: "reveal",
+  revealedCount: 4,
+  highlightedIndex: 0,
+});
+assert.equal(getParticipantDrawTimeline(9200, participantCount).phase, "result");
+assert.equal(getParticipantDrawTimeline(14200, participantCount).phase, "complete");
+assert.deepEqual(getShufflingParticipants(["a", "b", "c"], 0), ["a", "b", "c"]);
+assert.deepEqual(getShufflingParticipants(["a", "b", "c"], 120), ["b", "c", "a"]);
+console.log("✓ Synchronized draw animation shuffles for 6 seconds, reveals last-to-first every 800 ms and holds the full result for 5 seconds");

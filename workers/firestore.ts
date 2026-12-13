@@ -863,6 +863,29 @@ type DraftPrivateParticipant = {
   invitationStatus?: "active" | "consumed" | "revoked";
 };
 
+export function shuffleParticipantIndexes(
+  length: number,
+  randomUint32: () => number = () => crypto.getRandomValues(new Uint32Array(1))[0],
+) {
+  if (!Number.isSafeInteger(length) || length < 0) {
+    throw new RangeError("Participant count must be a non-negative safe integer.");
+  }
+
+  const indexes = Array.from({ length }, (_, index) => index);
+  const uint32Range = 0x1_0000_0000;
+  for (let index = indexes.length - 1; index > 0; index -= 1) {
+    const upperBound = index + 1;
+    const rejectionLimit = uint32Range - (uint32Range % upperBound);
+    let value: number;
+    do {
+      value = randomUint32();
+    } while (value >= rejectionLimit);
+    const selected = value % upperBound;
+    [indexes[index], indexes[selected]] = [indexes[selected], indexes[index]];
+  }
+  return indexes;
+}
+
 type DraftPrivateFields = {
   ownerUserId?: string | null;
   participants?: DraftPrivateParticipant[];
@@ -1634,6 +1657,57 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
     };
   }
 
+  async function updateDraftPresence(
+    request: typeof fetch,
+    projectId: string,
+    accessToken: string,
+    actorId: string,
+    body: Record<string, unknown>,
+  ) {
+    const draftId = requireString(body.draftId, "draft ID", 128);
+    if (!DRAFT_ID_PATTERN.test(draftId)) throw new FirestoreSecurityError(400, "Invalid draft ID.");
+    const privateDocumentName = documentResource(projectId, "draftPrivate", draftId);
+    const privateDocument = await getFirestoreDocument(request, accessToken, privateDocumentName);
+    if (!privateDocument?.fields || !isRecord(privateDocument.fields)) {
+      throw new FirestoreSecurityError(404, "Draft not found.");
+    }
+
+    const privateFields = decodeFirestoreFields(privateDocument.fields);
+    const isAssignedParticipant = Array.isArray(privateFields.participants) &&
+      privateFields.participants.some((participant) =>
+        isRecord(participant) && (participant.userId === actorId || participant.uid === actorId),
+      );
+    if (!isAssignedParticipant) {
+      throw new FirestoreSecurityError(403, "Only an assigned participant can update room presence.");
+    }
+
+    const presenceDigest = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(actorId),
+    );
+    const presenceId = base64UrlEncode(new Uint8Array(presenceDigest));
+    const presenceDocumentName = `${privateDocumentName}/presence/${presenceId}`;
+    const response = await request(
+      `https://firestore.googleapis.com/v1/${encodedResourceName(presenceDocumentName)}`,
+      {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          name: presenceDocumentName,
+          fields: {
+            userId: encodeFirestoreValue(actorId),
+            lastSeenAt: { timestampValue: new Date().toISOString() },
+          },
+        }),
+      },
+    );
+    await readJsonResponse(response, "Firestore draft presence update");
+    return { status: "updated" };
+  }
+
   const INVITE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
   async function hashInviteToken(value: unknown) {
@@ -2171,6 +2245,9 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       ) {
         throw new FirestoreSecurityError(409, "Use the start operation to begin a draft.");
       }
+      if (updates.status === "paused" && currentStatus !== "drafting" && currentStatus !== "paused") {
+        throw new FirestoreSecurityError(409, "Only an active draft can be paused.");
+      }
       if (
         updates.status !== undefined &&
         !["waiting", "drafting", "paused", "completed"].includes(String(updates.status))
@@ -2189,7 +2266,50 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
 
       const publicUpdates: Record<string, unknown> = { ...updates };
       const writes: unknown[] = [];
+      const publicFieldPaths = Object.keys(publicUpdates).concat(["privacyVersion", "updatedAt"]);
+      if (updates.status === "paused" && currentStatus === "drafting") {
+        const durationSeconds = Number(context.fields.turnDurationSeconds);
+        const startedAt = timestampMillis(context.fields.turnStartedAt);
+        if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
+          const remainingSeconds = startedAt === null
+            ? durationSeconds
+            : Math.max(0, Math.min(
+              durationSeconds,
+              Math.ceil((startedAt + durationSeconds * 1000 - Date.now()) / 1000),
+            ));
+          publicUpdates.pausedTurnRemainingSeconds = remainingSeconds;
+          publicFieldPaths.push("pausedTurnRemainingSeconds");
+        } else {
+          publicFieldPaths.push("pausedTurnRemainingSeconds");
+        }
+      }
+      if (updates.status === "drafting" && currentStatus === "paused") {
+        const durationSeconds = Number(context.fields.turnDurationSeconds);
+        const savedRemaining = context.fields.pausedTurnRemainingSeconds;
+        if (Number.isFinite(durationSeconds) && durationSeconds > 0) {
+          const remainingSeconds = typeof savedRemaining === "number" && Number.isInteger(savedRemaining)
+            ? Math.max(0, Math.min(durationSeconds, savedRemaining))
+            : durationSeconds;
+          const resumedAt = Date.now();
+          publicUpdates.turnStartedAt = {
+            __firestoreTimestamp: true,
+            value: new Date(resumedAt - (durationSeconds - remainingSeconds) * 1000).toISOString(),
+          };
+          publicFieldPaths.push("turnStartedAt");
+        }
+        publicFieldPaths.push("pausedTurnRemainingSeconds");
+      }
       if (updates.participants !== undefined) {
+        if (context.fields.participantOrderDrawn === true) {
+          const currentIds = (Array.isArray(context.fields.participants) ? context.fields.participants : [])
+            .map((participant) => isRecord(participant) ? participant.id : undefined);
+          const nextIds = Array.isArray(updates.participants)
+            ? updates.participants.map((participant) => isRecord(participant) ? participant.id : undefined)
+            : [];
+          if (currentIds.length !== nextIds.length || currentIds.some((id, index) => id !== nextIds[index])) {
+            throw new FirestoreSecurityError(409, "The drawn participant order is immutable.");
+          }
+        }
         const previousPublicParticipants = Array.isArray(context.fields.participants)
           ? context.fields.participants.filter(isRecord)
           : [];
@@ -2319,7 +2439,7 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       const publicWrite = documentUpdateWrite(
         context.documentName,
         publicUpdates,
-        Object.keys(publicUpdates).concat(["privacyVersion", "updatedAt"]),
+        publicFieldPaths,
         [serverTimestampTransform("updatedAt")],
       );
       publicWrite.update.fields.privacyVersion = encodeFirestoreValue(1);
@@ -2347,43 +2467,45 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
       if (context.fields.participantOrderDrawn === true) {
         throw new FirestoreSecurityError(409, "Participant order has already been drawn.");
       }
-      const incoming = body.participants;
-      const { publicParticipants, privateParticipants } = participantParts(
-        incoming,
-        context.privateFields.participants,
-      );
-      const oldIds = (Array.isArray(context.fields.participants) ? context.fields.participants : [])
-        .map((participant) => isRecord(participant) ? participant.id : undefined);
-      const newIds = publicParticipants.map((participant) => participant.id);
+      const currentParticipants = (Array.isArray(context.fields.participants)
+        ? context.fields.participants.filter(isRecord)
+        : []);
+      const oldIds = currentParticipants.map((participant) => participant.id);
       const expectedIds = Array.isArray(body.expectedParticipantIds)
         ? body.expectedParticipantIds
         : [];
       if (
-        oldIds.length !== newIds.length ||
         oldIds.length === 0 ||
-        new Set(newIds).size !== newIds.length ||
-        oldIds.some((id, index) => id !== expectedIds[index]) ||
-        oldIds.some((id) => !newIds.includes(id))
+        expectedIds.length !== oldIds.length ||
+        new Set(oldIds).size !== oldIds.length ||
+        oldIds.some((id, index) => id !== expectedIds[index])
       ) {
         throw new FirestoreSecurityError(409, "Participant order changed.");
       }
-      const resolved = await resolveParticipantEmails(
-        request,
-        accessToken,
-        projectId,
-        actorId,
-        privateParticipants,
-        context.privateFields.participants ?? [],
-      );
+      const currentPrivateParticipants = context.privateFields.participants ?? [];
+      if (currentPrivateParticipants.length !== currentParticipants.length) {
+        throw new FirestoreSecurityError(409, "Participant assignments changed.");
+      }
+      const shuffle = shuffleParticipantIndexes(currentParticipants.length);
+      const shuffledPublicParticipants = shuffle.map((index) => currentParticipants[index]);
+      const shuffledPrivateParticipants = shuffle.map((index) => currentPrivateParticipants[index]);
       return {
         writes: [
           documentUpdateWrite(
             context.documentName,
-            { participants: publicParticipants, participantOrderDrawn: true, privacyVersion: 1 },
-            ["participants", "participantOrderDrawn", "privacyVersion", "updatedAt"],
+            {
+              participants: shuffledPublicParticipants,
+              participantOrderDrawn: true,
+              participantDrawStartedAt: {
+                __firestoreTimestamp: true,
+                value: new Date().toISOString(),
+              },
+              privacyVersion: 1,
+            },
+            ["participants", "participantOrderDrawn", "participantDrawStartedAt", "privacyVersion", "updatedAt"],
             [serverTimestampTransform("updatedAt")],
           ),
-          draftPrivateWrite(context, { ...context.privateFields, participants: resolved }),
+          draftPrivateWrite(context, { ...context.privateFields, participants: shuffledPrivateParticipants }),
         ],
         result: { status: "drawn" },
       };
@@ -2432,6 +2554,14 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
         body.participants,
         context.privateFields.participants,
       );
+      if (context.fields.participantOrderDrawn === true) {
+        const currentIds = (Array.isArray(context.fields.participants) ? context.fields.participants : [])
+          .map((participant) => isRecord(participant) ? participant.id : undefined);
+        const nextIds = publicParticipants.map((participant) => participant.id);
+        if (currentIds.length !== nextIds.length || currentIds.some((id, index) => id !== nextIds[index])) {
+          throw new FirestoreSecurityError(409, "The drawn participant order is immutable.");
+        }
+      }
       const participantIds = privateParticipants.map((participant) => participant.userId?.trim() ?? "");
       if (
         Number(context.fields.participantCount ?? 0) !== publicParticipants.length ||
@@ -3818,6 +3948,8 @@ async function chatAuthorId(env: DraftWorkerEnv, draftId: string, userId: string
           actor.uid,
           requireString(body.draftId, "draft ID", 128),
         );
+      case "draft.presence":
+        return updateDraftPresence(request, projectId, accessToken, actor.uid, body);
       case "draft.join":
         return joinDraft(request, projectId, accessToken, actor, body);
       case "invite.create":
