@@ -101,24 +101,40 @@ function textContent(node) {
   return node?.props ? textContent(node.props.children) : "";
 }
 
+state[6] = [
+  { id: "nhl-old", name: "NHL older", season: "2024/25", sport: "NHL" },
+  { id: "nhl-new", name: "NHL newer", season: "2026/27", sport: "NHL" },
+  { id: "nba-only", name: "NBA", season: "2025/26", sport: "NBA" },
+];
 let tree = render();
-let tabs = findNodes(tree, (node) => node.type === "button" && node.props.role === "tab");
+let tabs = findNodes(tree, (node) => node.type === "button" && node.props.id?.startsWith("rankings-tab-"));
 assert.deepEqual(tabs.map((tab) => tab.props.children), ["NHL", "NBA", "NFL", "MLB"]);
 assert.equal(tabs[0].props["aria-selected"], true);
 assert.equal(tabs[0].props.disabled, false);
+let seasonTabs = findNodes(tree, (node) => node.type === "button" && node.props.id?.startsWith("rankings-season-tab-"));
+assert.deepEqual(seasonTabs.map((tab) => tab.props.children), ["Všechny sezóny", "2026/27", "2024/25"]);
+assert.equal(seasonTabs[0].props["aria-selected"], true);
+seasonTabs[2].props.onClick();
+tree = render();
+seasonTabs = findNodes(tree, (node) => node.type === "button" && node.props.id?.startsWith("rankings-season-tab-"));
+assert.equal(seasonTabs[0].props["aria-selected"], false);
+assert.equal(seasonTabs[2].props["aria-selected"], true);
+assert.ok(findNodes(tree, (node) => node.type === "h3").some((node) => textContent(node).includes("Uložené žebříčky NHL (0)")));
 
 tabs[1].props.onClick();
 tree = render();
-tabs = findNodes(tree, (node) => node.type === "button" && node.props.role === "tab");
+tabs = findNodes(tree, (node) => node.type === "button" && node.props.id?.startsWith("rankings-tab-"));
 assert.equal(tabs[1].props["aria-selected"], true);
 assert.equal(tabs[0].props["aria-selected"], false);
+seasonTabs = findNodes(tree, (node) => node.type === "button" && node.props.id?.startsWith("rankings-season-tab-"));
+assert.equal(seasonTabs[0].props["aria-selected"], true);
 assert.ok(findNodes(tree, (node) => node.type === "h1").some((node) =>
   textContent(node) === "Žebříčky atraktivity týmů NBA",
 ));
 
 tabs[2].props.onClick();
 tree = render();
-tabs = findNodes(tree, (node) => node.type === "button" && node.props.role === "tab");
+tabs = findNodes(tree, (node) => node.type === "button" && node.props.id?.startsWith("rankings-tab-"));
 assert.equal(tabs[2].props["aria-selected"], true);
 assert.ok(findNodes(tree, (node) => node.type === "h1").some((node) =>
   textContent(node) === "Žebříčky atraktivity týmů NFL",

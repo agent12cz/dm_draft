@@ -5,6 +5,10 @@ import { runInNewContext } from "node:vm";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
+import {
+  DRAFT_PRESENCE_STALE_AFTER_MS,
+  getParticipantPresenceStatus,
+} from "../src/lib/draftPresence.ts";
 
 const require = createRequire(import.meta.url);
 const source = readFileSync(new URL("../src/app/draft/[code]/page.tsx", import.meta.url), "utf8");
@@ -14,6 +18,7 @@ const compiled = ts.transpileModule(`${source}\nexport { DraftDetailPageContent 
 
 const now = Date.now();
 let fixture;
+let presenceFixture = [];
 let stateIndex = 0;
 let captureEffects = false;
 let snapshotListener;
@@ -26,7 +31,14 @@ const autoPickCalls = [];
 const hooks = {
   useState(initial) {
     const index = stateIndex++;
-    const overrides = [fixture, false, now, fixture.participants.map((participant) => participant.name)];
+    const overrides = [
+      fixture,
+      presenceFixture,
+      now,
+      false,
+      now,
+      fixture.participants.map((participant) => participant.name),
+    ];
     const isResultsTab = initial === "teams";
     return [isResultsTab ? resultsTab : index < overrides.length ? overrides[index] : typeof initial === "function" ? initial() : initial,
       (value) => { if (index === 0) snapshotDraft = value; if (isResultsTab) resultsTab = value; }];
@@ -53,6 +65,13 @@ runInNewContext(compiled, {
       }),
     };
     if (name === "@/components/DraftChat") return { DraftChat: chat };
+    if (name === "@/components/ParticipantDrawReveal") return {
+      ParticipantDrawReveal: ({ participants, startedAtMs, pending }) => React.createElement(
+        "div",
+        { "data-test": "participant-draw-reveal", "data-started-at": startedAtMs, "data-pending": pending },
+        participants.length,
+      ),
+    };
     if (name === "@/components/Navbar") return { Navbar: () => null };
     if (name === "@/components/PageContainer") return { PageContainer: container };
     if (name === "@/components/Card") return { Card: container };
@@ -81,6 +100,10 @@ runInNewContext(compiled, {
     if (name === "@/lib/turnCountdown") return {
       getTurnKey: (draftId, pickIndex, startedAt) => `${draftId}-${pickIndex}-${startedAt}`,
     };
+    if (name === "@/lib/draftPresence") return {
+      DRAFT_PRESENCE_STALE_AFTER_MS,
+      getParticipantPresenceStatus,
+    };
     if (name === "@/lib/snakeDraft") return { normalizeDraftItem: (item) => item };
     if (name.startsWith("@/lib/")) return {};
     return require(name);
@@ -101,7 +124,7 @@ function createDraft(picks) {
     return round % 2 === 0 ? index % 8 : 7 - index % 8;
   });
   const participants = Array.from({ length: 8 }, (_, index) => ({
-    id: `participant-${index}`, name: `Hráč ${index + 1}`, status: "ready", picks: [],
+    id: `participant-${index}`, name: `Hráč ${index + 1}`, userId: `player-${index}`, status: "ready", picks: [],
   }));
   const history = teams.slice(0, picks).map((team, index) => {
     const participantIndex = pickOrder[index];
@@ -149,6 +172,14 @@ assert.match(active, /Box A/);
 assert.match(active, /Box B/);
 console.log("✓ Eight-player active draft shows the current turn, timer, last pick, chat, controls and full box images");
 
+fixture = createDraft(10);
+fixture.participantOrderDrawn = true;
+fixture.participantDrawStartedAt = { toDate: () => new Date(now - 3000) };
+stateIndex = 0;
+const drawnMarkup = renderToStaticMarkup(React.createElement(testModule.exports.TestContent));
+assert.match(drawnMarkup, /data-test="participant-draw-reveal" data-started-at="[0-9]+" data-pending="false"/);
+console.log("✓ Organizer room passes the persisted draw timestamp to the shared reveal overlay after reload");
+
 assert.match(active, /role="tablist" aria-label="Přehled výběrů"/);
 assert.match(active, /id="admin-teams-panel" aria-labelledby="admin-teams-tab"(?! hidden)/);
 assert.match(active, /id="admin-history-panel" aria-labelledby="admin-history-tab" hidden/);
@@ -164,7 +195,7 @@ resultsTab = "teams";
 assert.equal((active.match(/data-participant-accordion="true"/g) ?? []).length, 8);
 assert.doesNotMatch(active, /<details[^>]*data-participant-accordion[^>]* open/);
 const accordion = active.match(/<details[^>]*data-participant-accordion[^>]*>([\s\S]*?)<\/details>/)?.[1];
-assert.match(accordion, /<summary[\s\S]*?Hráč 1[\s\S]*?Připojen[\s\S]*?1 týmů[\s\S]*?<\/summary>/);
+assert.match(accordion, /<summary[\s\S]*?Hráč 1[\s\S]*?Čeká na připojení[\s\S]*?1 týmů[\s\S]*?<\/summary>/);
 assert.doesNotMatch(accordion.match(/<summary[\s\S]*?<\/summary>/)?.[0] ?? "", /Posunout|Přiřadit|Vygenerovat/);
 assert.match(accordion, /aria-label="Posunout účastníka 1 nahoru"[^>]*disabled=""/);
 assert.match(accordion, /placeholder="Jméno účastníka 1" disabled=""/);
@@ -175,6 +206,25 @@ assert.match(waiting, /placeholder="Jméno účastníka 1"(?! disabled="")/);
 assert.doesNotMatch(waiting, /aria-label="Posunout účastníka 1 dolů"[^>]*disabled=""/);
 assert.doesNotMatch(waiting, /<button[^>]*disabled=""[^>]*>\s*Přiřadit uživatele/);
 console.log("✓ Results share two switchable panels; participant accordions start closed and retain controls with post-start locks");
+
+presenceFixture = [{ userId: "player-0", lastSeenAtMs: now }];
+fixture = createDraft(10);
+fixture.participants[1].userId = "player-0";
+stateIndex = 0;
+const connectedMarkup = renderToStaticMarkup(React.createElement(testModule.exports.TestContent));
+assert.equal((connectedMarkup.match(/>Připojen<\/span>/g) ?? []).length, 2);
+
+presenceFixture = [{ userId: "player-0", lastSeenAtMs: now - DRAFT_PRESENCE_STALE_AFTER_MS - 1 }];
+fixture = createDraft(10);
+stateIndex = 0;
+const disconnectedMarkup = renderToStaticMarkup(React.createElement(testModule.exports.TestContent));
+assert.match(disconnectedMarkup, /Hráč 1[\s\S]*?>Odpojen<\/span>/);
+assert.equal(getParticipantPresenceStatus("player-0", [
+  { userId: "player-0", lastSeenAtMs: now - DRAFT_PRESENCE_STALE_AFTER_MS - 1 },
+  { userId: "player-0", lastSeenAtMs: now },
+], now), "connected");
+presenceFixture = [];
+console.log("✓ Organizer shows waiting, live and stale presence correctly; multiple positions/windows share one UID status");
 
 const completed = render(32);
 assert.match(completed, /<div class="print-draft-page min-h-screen text-slate-100">/);

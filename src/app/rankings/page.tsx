@@ -16,7 +16,7 @@ import {
   filterRankingsBySport,
   type TeamRankingRecord,
 } from "@/lib/rankings";
-import { getProductSport, productSports, type ProductSport } from "@/lib/products";
+import { getProductSeasons, getProductSport, productSports, type ProductSport } from "@/lib/products";
 import { getTeamsForSport } from "@/lib/sportsTeams";
 import AuthGuard from "@/app/auth-guard";
 
@@ -41,6 +41,7 @@ type RankingOwner = {
 function RankingsPageContent() {
   const { isSuperadmin, profile } = useAuth();
   const [selectedSport, setSelectedSport] = useState<ProductSport>("NHL");
+  const [selectedSeason, setSelectedSeason] = useState("all");
   const [selectedOwnerUid, setSelectedOwnerUid] = useState("default");
   const activeOwnerUid = isSuperadmin ? selectedOwnerUid : profile?.uid ?? "";
   const [organizers, setOrganizers] = useState<RankingOwner[]>([]);
@@ -173,9 +174,22 @@ function RankingsPageContent() {
     () => products.filter((product) => product.sport === selectedSport),
     [products, selectedSport],
   );
+  const seasons = useMemo(() => getProductSeasons(sportProducts), [sportProducts]);
+  const seasonProducts = useMemo(
+    () => selectedSeason === "all"
+      ? sportProducts
+      : sportProducts.filter((product) => product.season.trim() === selectedSeason),
+    [selectedSeason, sportProducts],
+  );
+  const seasonRankings = useMemo(
+    () => selectedSeason === "all"
+      ? sportRankings
+      : sportRankings.filter((ranking) => ranking.season.trim() === selectedSeason),
+    [selectedSeason, sportRankings],
+  );
 
   const sportProductsWithRankingStatus = useMemo(() => {
-    return sportProducts.map((product) => {
+    return seasonProducts.map((product) => {
       const key = createSportRankingKey(selectedSport, product.name, product.season);
       const defaultRanking = defaultRankings.find((ranking) => ranking.id === key);
       const existingRanking = activeOwnerUid === "default"
@@ -189,7 +203,7 @@ function RankingsPageContent() {
         ranking: existingRanking ?? null,
       };
     });
-  }, [activeOwnerUid, defaultRankings, sportProducts, sportRankings, selectedSport]);
+  }, [activeOwnerUid, defaultRankings, seasonProducts, sportRankings, selectedSport]);
 
   function handleStartCreateNew(prefillSeries = "", prefillSeason = "") {
     setEditingId(null);
@@ -467,6 +481,7 @@ function RankingsPageContent() {
                 disabled={isEditing}
                 onClick={() => {
                   setSelectedSport(sport);
+                  setSelectedSeason("all");
                   setError(null);
                   setSuccessMessage(null);
                 }}
@@ -479,6 +494,46 @@ function RankingsPageContent() {
                 {sport}
               </button>
             ))}
+          </div>
+
+          <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
+            <div className="flex w-max min-w-full gap-2 pb-1" role="tablist" aria-label="Sezóna">
+              <button
+                type="button"
+                role="tab"
+                id="rankings-season-tab-all"
+                aria-selected={selectedSeason === "all"}
+                aria-controls="rankings-panel"
+                disabled={isEditing}
+                onClick={() => setSelectedSeason("all")}
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  selectedSeason === "all"
+                    ? "border-[#18C964]/50 bg-[#18C964]/15 text-[#8ef0b5]"
+                    : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-white"
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+              >
+                Všechny sezóny
+              </button>
+              {seasons.map((season, index) => (
+                <button
+                  key={season}
+                  type="button"
+                  role="tab"
+                  id={`rankings-season-tab-${index}`}
+                  aria-selected={selectedSeason === season}
+                  aria-controls="rankings-panel"
+                  disabled={isEditing}
+                  onClick={() => setSelectedSeason(season)}
+                  className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    selectedSeason === season
+                      ? "border-[#18C964]/50 bg-[#18C964]/15 text-[#8ef0b5]"
+                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-white"
+                  } disabled:cursor-not-allowed disabled:opacity-60`}
+                >
+                  {season}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Feedback messages */}
@@ -857,7 +912,7 @@ function RankingsPageContent() {
           {!isEditing && (
             <div id="rankings-panel" role="tabpanel" aria-labelledby={`rankings-tab-${selectedSport.toLowerCase()}`} className="space-y-4">
               <div className="flex items-center justify-between">
-                <h3 className="text-lg font-bold text-white">Uložené žebříčky {selectedSport} ({sportRankings.length})</h3>
+                <h3 className="text-lg font-bold text-white">Uložené žebříčky {selectedSport} ({seasonRankings.length})</h3>
                 <span className="text-xs text-slate-500">
                   {activeOwnerUid === "default"
                     ? "Výchozí žebříčky superadmina"
@@ -869,7 +924,7 @@ function RankingsPageContent() {
                 <div className="rounded-2xl border border-slate-800 bg-slate-950/50 p-8 text-center text-sm text-slate-400">
                   Načítám žebříčky...
                 </div>
-              ) : sportRankings.length === 0 ? (
+              ) : seasonRankings.length === 0 ? (
                 <div className="rounded-3xl border border-dashed border-slate-800 bg-slate-950/40 p-10 text-center">
                   <p className="text-4xl">
   {selectedSport === "NHL" ? "🏒" : selectedSport === "NBA" ? "🏀" : selectedSport === "NFL" ? "🏈" : selectedSport === "MLB" ? "⚾" : "⚽"}
@@ -892,7 +947,7 @@ function RankingsPageContent() {
                 </div>
               ) : (
                 <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {sportRankings.map((ranking) => {
+                  {seasonRankings.map((ranking) => {
                     const topTeams = ranking.teamOrder
                       .slice(0, 5)
                       .map((id) => teamLookup.get(id))

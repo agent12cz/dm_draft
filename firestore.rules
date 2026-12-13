@@ -2,6 +2,16 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    function hasDraftPresenceAccess(draftId) {
+      return request.auth != null && (
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ["admin", "superadmin"] ||
+        (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "organizer" &&
+          get(/databases/$(database)/documents/draftPrivate/$(draftId)).data.ownerUserId == request.auth.uid
+        )
+      );
+    }
+
     match /publicDrafts/{draftId} {
       allow read: if true;
       allow write: if false;
@@ -24,6 +34,11 @@ service cloud.firestore {
 
     match /draftPrivate/{draftId} {
       allow read, write: if false;
+
+      match /presence/{presenceId} {
+        allow read: if hasDraftPresenceAccess(draftId);
+        allow write: if false;
+      }
     }
 
     match /users/{userId} {

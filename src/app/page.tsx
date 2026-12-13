@@ -298,7 +298,7 @@ function HomeContent() {
               Vítejte v DM Draft
             </h1>
             <p className="text-lg leading-8 text-slate-400">
-              Moderní pracovní plocha pro draftování týmů v hokejových breacích.
+              Moderní pracovní plocha pro draftování týmů ve sportovních breacích.
             </p>
           </div>
 

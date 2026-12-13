@@ -12,10 +12,16 @@ import { startInstantAutoPick } from "@/lib/instantAutoPick";
 import { defaultDraftItems, normalizeDraftItem } from "@/lib/snakeDraft";
 import { ensureAllTeamsInOrder } from "@/lib/rankings";
 import { getTurnKey } from "@/lib/turnCountdown";
+import {
+  getParticipantPresenceStatus,
+  type DraftPresenceRecord,
+} from "@/lib/draftPresence";
 import AuthGuard from "@/app/auth-guard";
 import { useAuth } from "@/components/AuthProvider";
 import { DraftChat } from "@/components/DraftChat";
-import { animateParticipantDraw, drawParticipantOrder, ParticipantDrawError } from "@/lib/participantDraw";
+import { DraftOrderStrip } from "@/components/DraftOrderStrip";
+import { drawParticipantOrder, ParticipantDrawError } from "@/lib/participantDraw";
+import { ParticipantDrawReveal } from "@/components/ParticipantDrawReveal";
 import { startDraft, StartDraftError } from "@/lib/startDraft";
 import { commitParticipantUpdate, ParticipantUpdateConflict } from "@/lib/participantUpdate";
 import { TeamLogo as SharedTeamLogo } from "@/components/TeamLogo";
@@ -94,6 +100,7 @@ type Draft = {
   teamRanking?: string[];
   teamRankingLocked?: boolean;
   participantOrderDrawn?: boolean;
+  participantDrawStartedAt?: unknown;
 };
 
 type TurnDurationOption = "none" | "10" | "15" | "20" | "30" | "45" | "60" | "custom";
@@ -177,6 +184,8 @@ function DraftDetailPageContent() {
   const code = Array.isArray(params.code) ? params.code[0] : params.code;
   const { user, profile } = useAuth();
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [presenceRecords, setPresenceRecords] = useState<DraftPresenceRecord[]>([]);
+  const [presenceNow, setPresenceNow] = useState(() => Date.now());
   const [isLoading, setIsLoading] = useState(Boolean(code));
   const [clockNow, setClockNow] = useState(() => Date.now());
   const [participantNames, setParticipantNames] = useState<string[]>([]);
@@ -219,16 +228,13 @@ function DraftDetailPageContent() {
   const [isRankingExpanded, setIsRankingExpanded] = useState(false);
   const [draggedRankIndex, setDraggedRankIndex] = useState<number | null>(null);
   const [dragOverRankIndex, setDragOverRankIndex] = useState<number | null>(null);
-  const [drawAnimation, setDrawAnimation] = useState<{
-    participants: DraftParticipant[];
-    startedAt: number | null;
-    offset: number;
-  } | null>(null);
   const drawingRef = useRef(false);
   const refreshDraftRef = useRef<((signal: AbortSignal) => Promise<void>) | null>(null);
   const [userSearchError, setUserSearchError] = useState<string | null>(null);
   const [resultsTab, setResultsTab] = useState<"teams" | "history">("teams");
   const [autoPickFeedback, setAutoPickFeedback] = useState<string | null>(null);
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [pendingDrawStartedAtMs, setPendingDrawStartedAtMs] = useState<number | null>(null);
 
   const closeReplaceDialog = useCallback(() => {
     setReplaceSelection(null);
@@ -367,6 +373,7 @@ function DraftDetailPageContent() {
           teamRanking: Array.isArray(data.teamRanking) ? (data.teamRanking as string[]) : undefined,
           teamRankingLocked: Boolean(data.teamRankingLocked || (data.status && data.status !== "waiting")),
           participantOrderDrawn: data.participantOrderDrawn === true,
+          participantDrawStartedAt: data.participantDrawStartedAt,
         };
 
         setDraft(draftData);
@@ -537,6 +544,7 @@ function DraftDetailPageContent() {
   const currentPickNumber = draft ? draft.currentPickIndex + 1 : 1;
   const completedPickCount = draft?.history.filter((entry) => entry.type === "pick").length ?? 0;
   const turnStartedAtDate = getTimestampDate(draft?.turnStartedAt);
+  const participantDrawStartedAtMs = getTimestampDate(draft?.participantDrawStartedAt)?.getTime() ?? null;
   const remainingTurnSeconds = draft?.status === "drafting" && draft.turnDurationSeconds !== null && turnStartedAtDate
     ? Math.max(0, Math.ceil((turnStartedAtDate.getTime() + draft.turnDurationSeconds * 1000 - clockNow) / 1000))
     : null;
@@ -623,15 +631,63 @@ function DraftDetailPageContent() {
   const canManageSkipAction = Boolean(draft && draft.status === "drafting" && !isSubmittingTurnAction && !isUpdating);
 
   useEffect(() => {
-    if (drawAnimation?.startedAt == null) return;
-    return animateParticipantDraw(
-      (offset) => setDrawAnimation((current) => current ? { ...current, offset } : null),
-      () => {
-        drawingRef.current = false;
-        setDrawAnimation(null);
-      },
-    );
-  }, [drawAnimation?.startedAt]);
+    if (!draft?.participantOrderDrawn || !draft.participantDrawStartedAt) return;
+    drawingRef.current = false;
+    setIsDrawing(false);
+    setPendingDrawStartedAtMs(null);
+  }, [draft?.participantDrawStartedAt, draft?.participantOrderDrawn]);
+
+  useEffect(() => {
+    const draftId = draft?.id;
+    if (!draftId || !user) {
+      setPresenceRecords([]);
+      return;
+    }
+
+    let isCancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    void getFirebaseClient().then(({ db, firestoreApi }) => {
+      if (isCancelled) return;
+      unsubscribe = firestoreApi.onSnapshot(
+        firestoreApi.collection(db, "draftPrivate", draftId, "presence"),
+        (snapshot) => {
+          setPresenceRecords(snapshot.docs.map((presenceSnapshot) => {
+            const data = presenceSnapshot.data();
+            const lastSeenAt = data.lastSeenAt;
+            const lastSeenAtMs = lastSeenAt && typeof lastSeenAt === "object" &&
+              "toMillis" in lastSeenAt && typeof lastSeenAt.toMillis === "function"
+              ? lastSeenAt.toMillis()
+              : Number.NaN;
+            return {
+              userId: typeof data.userId === "string" ? data.userId : "",
+              lastSeenAtMs,
+            };
+          }));
+        },
+        (presenceError) => {
+          console.error("Could not observe draft participant presence.", presenceError);
+          setPresenceRecords([]);
+        },
+      );
+    }).catch((presenceError) => {
+      if (!isCancelled) {
+        console.error("Could not observe draft participant presence.", presenceError);
+        setPresenceRecords([]);
+      }
+    });
+
+    return () => {
+      isCancelled = true;
+      unsubscribe?.();
+      setPresenceRecords([]);
+    };
+  }, [draft?.id, user?.uid]);
+
+  useEffect(() => {
+    if (!draft?.id || presenceRecords.length === 0) return;
+    const intervalId = window.setInterval(() => setPresenceNow(Date.now()), 15_000);
+    return () => window.clearInterval(intervalId);
+  }, [draft?.id, presenceRecords.length]);
 
   useEffect(() => {
     if (draft?.status !== "drafting" || draft.turnDurationSeconds === null) {
@@ -1433,11 +1489,10 @@ function DraftDetailPageContent() {
     drawingRef.current = true;
     setError(null);
     setSelectedParticipantIndex(null);
-    setDrawAnimation({ participants: draft.participants, startedAt: null, offset: 0 });
+    setIsDrawing(true);
+    setPendingDrawStartedAtMs(Date.now());
     try {
-      const { db, firestoreApi } = await getFirebaseClient();
-      await drawParticipantOrder(db, firestoreApi, draft.id, draft.participants, normalizeParticipant);
-      setDrawAnimation((current) => current ? { ...current, startedAt: Date.now() } : null);
+      await drawParticipantOrder(draft.id, draft.participants);
     } catch (shuffleError) {
       console.error("Participant draw failed", shuffleError);
       const message = shuffleError instanceof ParticipantDrawError
@@ -1450,7 +1505,8 @@ function DraftDetailPageContent() {
         : "Nepodařilo se náhodně vylosovat pořadí účastníků.";
       setError(message);
       drawingRef.current = false;
-      setDrawAnimation(null);
+      setIsDrawing(false);
+      setPendingDrawStartedAtMs(null);
     }
   }
 
@@ -1514,6 +1570,12 @@ function DraftDetailPageContent() {
   return (
     <div className="print-draft-page min-h-screen text-slate-100">
       <Navbar helpOpensInNewTab />
+      <ParticipantDrawReveal
+        participants={draft.participants}
+        startedAtMs={participantDrawStartedAtMs}
+        pending={isDrawing}
+        pendingStartedAtMs={pendingDrawStartedAtMs}
+      />
       <PageContainer className={isDraftWaiting ? "py-4 lg:py-6" : "py-8 lg:py-10"}>
         <div className="mx-auto flex max-w-7xl flex-col gap-3 print:hidden">
           <div className="grid items-start gap-3 lg:grid-cols-2 xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)]">
@@ -1556,7 +1618,7 @@ function DraftDetailPageContent() {
                   <button
                     type="button"
                     onClick={() => void handleStartDraft()}
-                    disabled={isUpdating || Boolean(drawAnimation) || !canStartDraft}
+                    disabled={isUpdating || isDrawing || !canStartDraft}
                     className="rounded-xl bg-[#18C964] px-3.5 py-2 text-sm font-semibold text-slate-950 transition hover:bg-[#13b15a] disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     Spustit draft
@@ -1777,6 +1839,14 @@ function DraftDetailPageContent() {
           </Card>
           </div>
 
+          <DraftOrderStrip
+            participants={draft.participants}
+            pickOrder={draft.pickOrder}
+            currentPickIndex={draft.currentPickIndex}
+            status={draft.status}
+            isCompleted={draft.status === "completed" || availableItems.length === 0}
+          />
+
           <Card className="space-y-4 !p-4 sm:!p-5">
             <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
               <div>
@@ -1834,23 +1904,28 @@ function DraftDetailPageContent() {
               </div>
             ) : null}
 
-            {drawAnimation ? (
-              <div aria-live="polite" className="text-sm font-semibold text-[#8ef0b5]">
-                {drawAnimation.startedAt === null ? "Ukládám vylosované pořadí…" : "Losování pořadí probíhá…"}
-              </div>
-            ) : draft.participantOrderDrawn ? (
+            {draft.participantOrderDrawn ? (
               <p className="text-sm font-semibold text-[#8ef0b5]">Pořadí vylosováno</p>
             ) : null}
-            <fieldset disabled={Boolean(drawAnimation)} className="min-w-0 space-y-4">
+            <fieldset disabled={isDrawing} className="min-w-0 space-y-4">
             <div className="space-y-2">
-              {(drawAnimation
-                ? drawAnimation.participants.map((_, index, participants) => participants[(index + drawAnimation.offset) % participants.length])
-                : draft.participants).map((participant, index) => {
+              {draft.participants.map((participant, index) => {
                 const isCurrentTurn = currentParticipant?.id === participant.id;
+                const participantUserId = getResolvedParticipantUserId(participant);
+                const isAssignedParticipant = Boolean(participantUserId);
+                const presenceStatus = getParticipantPresenceStatus(
+                  participantUserId,
+                  presenceRecords,
+                  presenceNow,
+                );
                 const participantStatusLabel = participant.status === "pending-registration"
                   ? "Čeká na registraci"
-                  : participant.status === "ready"
+                  : isAssignedParticipant && presenceStatus === "connected"
                     ? "Připojen"
+                    : isAssignedParticipant && presenceStatus === "disconnected"
+                      ? "Odpojen"
+                    : isAssignedParticipant
+                      ? "Čeká na připojení"
                   : isCurrentTurn && !isDraftWaiting
                     ? "Na tahu"
                     : isDraftWaiting
@@ -1858,8 +1933,12 @@ function DraftDetailPageContent() {
                       : "Rezervováno";
                 const participantStatusClass = participant.status === "pending-registration"
                   ? "border-amber-400/30 bg-amber-400/10 text-amber-200"
-                  : participant.status === "ready"
+                  : isAssignedParticipant && presenceStatus === "connected"
                     ? "border-[#18C964]/20 bg-[#18C964]/10 text-[#8ef0b5]"
+                    : isAssignedParticipant && presenceStatus === "disconnected"
+                      ? "border-red-400/30 bg-red-400/10 text-red-200"
+                    : isAssignedParticipant
+                      ? "border-amber-400/30 bg-amber-400/10 text-amber-200"
                   : isCurrentTurn && !isDraftWaiting
                     ? "border-orange-500/20 bg-orange-500/10 text-orange-300"
                     : "border-slate-700 bg-slate-900/70 text-slate-300";
@@ -2078,10 +2157,10 @@ function DraftDetailPageContent() {
               <button
                 type="button"
                 onClick={() => shuffleParticipants()}
-                disabled={isUpdating || isSavingNames || isSettingsLocked || draft.participantOrderDrawn}
+                disabled={isDrawing || isUpdating || isSavingNames || isSettingsLocked || draft.participantOrderDrawn}
                 className="rounded-2xl border border-slate-700 bg-slate-900/80 px-4 py-2 text-sm font-semibold text-slate-200 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-70"
               >
-                {draft.participantOrderDrawn ? "Pořadí vylosováno" : "Náhodně vylosovat pořadí"}
+                {draft.participantOrderDrawn ? "Pořadí vylosováno" : isDrawing ? "Losuji pořadí..." : "Náhodně vylosovat pořadí"}
               </button>
             </div>
             </fieldset>

@@ -60,6 +60,7 @@ const draft = {
     { id: "team-b", name: "Team B", logo: "", sport: "NHL" },
   ],
   history: [], turnDurationSeconds: null,
+  participantDrawStartedAt: null,
   playerPriorities: { "player-1": ["team-a", "team-b"] },
 };
 const state = [];
@@ -122,6 +123,13 @@ const component = load("../src/components/PlayerDraftPage.tsx", {
   "@/components/PageContainer": { PageContainer: container },
   "@/components/Card": { Card: container },
   "@/components/DraftChat": { DraftChat: () => null },
+  "@/components/ParticipantDrawReveal": {
+    ParticipantDrawReveal: ({ participants, startedAtMs }) => React.createElement(
+      "div",
+      { "data-test": "participant-draw-reveal", "data-started-at": startedAtMs },
+      participants.length,
+    ),
+  },
   "@/components/PickAnnouncement": { PickAnnouncement: announcement },
   "@/components/TeamLogo": { TeamLogo: ({ team, className }) => React.createElement("span", { className }, team.name) },
   "@/lib/pickAnnouncements": load("../src/lib/pickAnnouncements.ts", {}),
@@ -247,6 +255,20 @@ assert.equal(state[0].participants[1].userId, undefined);
 assert.deepEqual([...state[0].playerPriorities[user.uid]], ["team-b", "team-a"]);
 cleanup();
 console.log("✓ Public snapshots obtain the participant UID and own priorities from authorized private access");
+
+reset();
+draft.participantDrawStartedAt = { toDate: () => new Date(123456) };
+snapshotData = draft;
+render();
+const drawSnapshotCleanup = effects[0]();
+await flush();
+assert.equal(state[0].participantDrawStartedAt.toDate().getTime(), 123456);
+const drawOverlay = find(render(), (node) => node.type?.name === "ParticipantDrawReveal");
+assert.equal(drawOverlay.props.startedAtMs, 123456);
+drawSnapshotCleanup();
+draft.participantDrawStartedAt = null;
+snapshotData = draft;
+console.log("✓ Player room replays only the persisted server draw event from its realtime snapshot");
 
 reset();
 draft.participants = [

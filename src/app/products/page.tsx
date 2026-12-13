@@ -10,6 +10,7 @@ import { callFirestoreWorker } from "@/lib/firestoreWorker";
 import { canManageDrafts } from "@/lib/roles";
 import {
   filterProductsBySport,
+  getProductSeasons,
   isProductSport,
   productSports,
   type ProductSport,
@@ -76,6 +77,7 @@ function ProductsPageContent() {
   const canCreateProducts = canManageDrafts(profile?.role);
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedSport, setSelectedSport] = useState<ProductSport>("NHL");
+  const [selectedSeason, setSelectedSeason] = useState("all");
   const [searchText, setSearchText] = useState("");
   const [ownershipFilter, setOwnershipFilter] = useState<ProductOwnershipFilter>("all");
   const [statusFilter, setStatusFilter] = useState<ProductStatusFilter>("all");
@@ -258,9 +260,16 @@ function ProductsPageContent() {
     () => filterProductsBySport(products, selectedSport),
     [products, selectedSport],
   );
+  const seasons = useMemo(() => getProductSeasons(sportProducts), [sportProducts]);
+  const seasonProducts = useMemo(
+    () => selectedSeason === "all"
+      ? sportProducts
+      : sportProducts.filter((product) => product.season.trim() === selectedSeason),
+    [selectedSeason, sportProducts],
+  );
   const visibleProducts = useMemo(() => {
     const query = searchText.trim().toLocaleLowerCase("cs-CZ");
-    return sportProducts.filter((product) => {
+    return seasonProducts.filter((product) => {
       const matchesName = !query || product.name.toLocaleLowerCase("cs-CZ").includes(query);
       const matchesOwner = ownershipFilter === "all" ||
         (ownershipFilter === "mine" ? product.isOwner : !product.isOwner);
@@ -268,10 +277,11 @@ function ProductsPageContent() {
         (statusFilter === "active" ? product.active && !product.archived : product.archived);
       return matchesName && matchesOwner && matchesStatus;
     });
-  }, [ownershipFilter, searchText, sportProducts, statusFilter]);
+  }, [ownershipFilter, searchText, seasonProducts, statusFilter]);
 
   function handleSelectSport(sport: ProductSport) {
     setSelectedSport(sport);
+    setSelectedSeason("all");
     setFormValues((current) => ({ ...current, sport }));
     setEditingProductId(null);
   }
@@ -342,6 +352,44 @@ function ProductsPageContent() {
                 + Přidat box
               </button>
             ) : null}
+          </div>
+
+          <div className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
+            <div className="flex w-max min-w-full gap-2 pb-1" role="tablist" aria-label="Sezóna">
+              <button
+                type="button"
+                role="tab"
+                id="products-season-tab-all"
+                aria-selected={selectedSeason === "all"}
+                aria-controls="products-panel"
+                onClick={() => setSelectedSeason("all")}
+                className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                  selectedSeason === "all"
+                    ? "border-[#18C964]/50 bg-[#18C964]/15 text-[#8ef0b5]"
+                    : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-white"
+                }`}
+              >
+                Všechny sezóny
+              </button>
+              {seasons.map((season, index) => (
+                <button
+                  key={season}
+                  type="button"
+                  role="tab"
+                  id={`products-season-tab-${index}`}
+                  aria-selected={selectedSeason === season}
+                  aria-controls="products-panel"
+                  onClick={() => setSelectedSeason(season)}
+                  className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    selectedSeason === season
+                      ? "border-[#18C964]/50 bg-[#18C964]/15 text-[#8ef0b5]"
+                      : "border-slate-800 bg-slate-950/60 text-slate-400 hover:border-slate-700 hover:text-white"
+                  }`}
+                >
+                  {season}
+                </button>
+              ))}
+            </div>
           </div>
 
           <Card className="grid gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_12rem_12rem]">

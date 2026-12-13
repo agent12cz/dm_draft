@@ -57,8 +57,23 @@ try {
       ],
       playerPriorities: { "player-2": ["team-a", "team-b"] },
     });
+    await setDoc(doc(db, "draftPrivate", "other-room"), {
+      ownerUserId: "other-owner",
+      participants: [],
+      playerPriorities: {},
+    });
+    await setDoc(doc(db, "draftPrivate", "room", "presence", "player-session"), {
+      userId: "player-1",
+      lastSeenAt: Timestamp.fromDate(new Date()),
+    });
+    await setDoc(doc(db, "draftPrivate", "other-room", "presence", "other-player-session"), {
+      userId: "player-2",
+      lastSeenAt: Timestamp.fromDate(new Date()),
+    });
     await setDoc(doc(db, "users", "player-1"), { role: "participant" });
     await setDoc(doc(db, "users", "player-2"), { role: "participant" });
+    await setDoc(doc(db, "users", "superadmin"), { role: "superadmin" });
+    await setDoc(doc(db, "users", "other-owner"), { role: "organizer" });
     await setDoc(doc(db, "users", "owner"), { email: "private@example.test" });
     await setDoc(doc(db, "users", "private-owner"), {
       userId: "private-owner",
@@ -98,6 +113,31 @@ try {
   console.log("✓ Authenticated clients cannot write drafts, chat, products, rankings or private data");
 
   const playerDb = environment.authenticatedContext("player-1").firestore();
+  const presenceCollection = collection(playerDb, "draftPrivate", "room", "presence");
+  const presenceDocument = doc(playerDb, "draftPrivate", "room", "presence", "player-session");
+  const organizerDb = environment.authenticatedContext("private-owner").firestore();
+  const otherPresenceDocument = doc(organizerDb, "draftPrivate", "other-room", "presence", "other-player-session");
+  const otherPresenceCollection = collection(organizerDb, "draftPrivate", "other-room", "presence");
+  const superadminDb = environment.authenticatedContext("superadmin").firestore();
+  await assertSucceeds(getDoc(doc(organizerDb, "draftPrivate", "room", "presence", "player-session")));
+  await assertSucceeds(getDocs(collection(organizerDb, "draftPrivate", "room", "presence")));
+  await assertFails(getDoc(otherPresenceDocument));
+  await assertFails(getDocs(otherPresenceCollection));
+  await assertSucceeds(getDoc(doc(superadminDb, "draftPrivate", "room", "presence", "player-session")));
+  await assertSucceeds(getDocs(collection(superadminDb, "draftPrivate", "room", "presence")));
+  await assertSucceeds(getDoc(doc(superadminDb, "draftPrivate", "other-room", "presence", "other-player-session")));
+  await assertSucceeds(getDocs(collection(superadminDb, "draftPrivate", "other-room", "presence")));
+  await assertFails(getDoc(doc(playerDb, "draftPrivate", "room", "presence", "player-session")));
+  await assertFails(getDocs(presenceCollection));
+  await assertFails(setDoc(doc(organizerDb, "draftPrivate", "room", "presence", "organizer-write"), {
+    userId: "forged-player",
+  }));
+  await assertFails(setDoc(doc(superadminDb, "draftPrivate", "room", "presence", "superadmin-write"), {
+    userId: "forged-player",
+  }));
+  await assertFails(setDoc(presenceDocument, { userId: "forged-player" }));
+  console.log("✓ Superadmins read all presence; organizers read only owned drafts; players cannot read and client writes are denied");
+
   await assertFails(updateDoc(doc(playerDb, "publicDrafts", "room"), {
     "playerPriorities.player-1": ["team-b", "team-a"],
   }));
@@ -172,6 +212,19 @@ try {
   assert.equal(access.participantIndex, 0);
   assert.equal(access.participants[0].userId, "player-1");
   assert.deepEqual(access.playerPriorities, ["team-b", "team-a"]);
+  assert.equal((await executeFirestoreSecurityOperation(
+    workerEnv,
+    { uid: "player-1" },
+    { operation: "draft.presence", draftId: "room" },
+    emulatorRequest,
+  )).status, "updated");
+  await environment.withSecurityRulesDisabled(async (context) => {
+    const presence = await getDocs(collection(context.firestore(), "draftPrivate", "room", "presence"));
+    assert.equal(presence.size, 2);
+    assert.ok(presence.docs.some((presenceDoc) =>
+      presenceDoc.data().userId === "player-1" && presenceDoc.id !== "player-session",
+    ));
+  });
   await assert.rejects(
     runWorker("player-1", { userId: "player-2", priorities: ["forged"] }),
     (error) => error.status === 400,

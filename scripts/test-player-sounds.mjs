@@ -46,13 +46,15 @@ function fixture(sharedStorage = new Map()) {
   }
   test.setNow(15_000);
   test.controller.update({ ...next, secondsLeft: 0 });
-  assert.equal(test.tones.length, 7);
-  assert.deepEqual(test.tones.slice(2).map((tone) => tone.at), [10_000, 11_000, 12_000, 13_000, 14_000]);
-  assert.ok(test.tones.at(-1).frequency > test.tones.at(-2).frequency);
+  test.controller.update({ ...next, secondsLeft: 0 });
+  assert.equal(test.tones.length, 8);
+  assert.deepEqual(test.tones.slice(2).map((tone) => tone.at), [10_000, 11_000, 12_000, 13_000, 14_000, 15_000]);
+  assert.equal(test.tones.at(-1).frequency, 520);
+  assert.equal(test.tones.at(-1).length, 0.22);
   test.setNow(15_000);
   test.controller.update(next);
   assert.ok(test.tones.every((tone) => tone.stopped));
-  console.log("✓ A new own turn beeps once at displayed 5/4/3/2/1, never at 6 or 0");
+  console.log("✓ A new own turn beeps once at 5/4/3/2/1 and plays one distinct tone at 0");
 }
 
 {
@@ -143,6 +145,30 @@ function fixture(sharedStorage = new Map()) {
   test.controller.update({ ...noLimit, ownTurn: false });
   assert.ok(test.tones.every((tone) => tone.stopped));
   console.log("✓ Turn end, pause, completion and manual stop cancel all tones; untimed turns have no countdown");
+}
+
+{
+  const test = fixture();
+  test.controller.update({ ...test.turn, ownTurn: false, secondsLeft: 0 });
+  test.controller.update({ ...test.turn, key: "paused", ownTurn: false, secondsLeft: 0 });
+  assert.equal(test.tones.length, 0);
+
+  const firstPosition = { ...test.turn, key: "draft-0", ownTurn: true, secondsLeft: 5 };
+  test.controller.update(firstPosition);
+  test.setNow(15_000);
+  test.controller.update({ ...firstPosition, secondsLeft: 0 });
+  test.controller.update({ ...firstPosition, secondsLeft: 0 });
+  const secondPosition = {
+    ...firstPosition,
+    key: "draft-2",
+    startedAt: 15_000,
+    secondsLeft: 15,
+  };
+  test.controller.update(secondPosition);
+  test.setNow(30_000);
+  test.controller.update({ ...secondPosition, secondsLeft: 0 });
+  assert.equal(test.tones.filter((tone) => tone.frequency === 520).length, 2);
+  console.log("✓ Zero is silent for non-active players and resets for another position of the same player");
 }
 
 {
@@ -297,12 +323,12 @@ for (const secondsLeft of [6, 5, 4, 3, 2, 1, 0]) {
   currentTurn = { ...currentTurn, secondsLeft };
   sounds = renderHook();
 }
-assert.equal(contexts[0].oscillators.length, 7);
+assert.equal(contexts[0].oscillators.length, 8);
 assert.deepEqual(contexts[0].oscillators.slice(0, 2).map((tone) => tone.startAt), [0, 0.18]);
-assert.deepEqual(contexts[0].oscillators.slice(2).map((tone) => tone.frequencyValue), [780, 780, 780, 780, 1040]);
+assert.deepEqual(contexts[0].oscillators.slice(2).map((tone) => tone.frequencyValue), [780, 780, 780, 780, 1040, 520]);
 assert.ok(contexts[0].gains.every((gain) => gain.events.some((event) => event[0] === "ramp")));
 renderHook();
-assert.equal(contexts[0].oscillators.length, 7);
+assert.equal(contexts[0].oscillators.length, 8);
 sounds.toggle();
 assert.equal(enabled, false);
 assert.equal(stored.get("dm-draft-sound-enabled"), "false");
@@ -315,7 +341,7 @@ await flush();
 sounds = renderHook();
 assert.equal(enabled, true);
 assert.equal(stored.get("dm-draft-sound-enabled"), "true");
-assert.equal(contexts[0].oscillators.length, 7);
+assert.equal(contexts[0].oscillators.length, 8);
 storageFails = true;
 sounds.toggle();
 sounds = renderHook();
@@ -339,12 +365,12 @@ assert.equal(sounds.ready, true);
 assert.equal(contexts[0].oscillators.length, beforeSuspension);
 assert.equal(timeouts.size, 1);
 const expiry = [...timeouts.values()][0];
-assert.equal(expiry.at, 15_000);
-wallTime = 15_000;
+assert.equal(expiry.at, 15_250);
+wallTime = 15_250;
 expiry.callback();
 assert.ok(contexts[0].oscillators.every((oscillator) => oscillator.stops >= 2));
 const afterExpiryOscillators = contexts[0].oscillators.length;
-currentTurn = { ...currentTurn, key: "after-expiry", startedAt: 15_000 };
+currentTurn = { ...currentTurn, key: "after-expiry", ownTurn: false, startedAt: 15_000, secondsLeft: null };
 sounds = renderHook();
 assert.equal(contexts[0].oscillators.length, afterExpiryOscillators);
 sounds.stop();
@@ -382,7 +408,8 @@ console.log("✓ Saved OFF survives reopening; first visits default to ON withou
 
 const playerSource = readFileSync(new URL("../src/components/PlayerDraftPage.tsx", import.meta.url), "utf8");
 assert.doesNotMatch(playerSource, /new Audio\(|your-turn\.mp3/);
-assert.match(playerSource, /ownTurn: isCurrentUserTurn && !isCompleted && !isSubmittingPick && !isTurnExpired/);
+assert.match(playerSource, /ownTurn: isCurrentUserTurn && !isCompleted && !isSubmittingPick/);
+assert.doesNotMatch(playerSource, /ownTurn:.*!isTurnExpired/);
 assert.match(playerSource, /sounds\.stop\(\);\s*setIsSubmittingPick\(true\)/);
 assert.match(playerSource, /Zapnout zvuk/);
 console.log("✓ Player UI gates sounds to the current player and stops before a manual pick, without audio files");

@@ -264,6 +264,19 @@ function createFirestoreMock(initial = {}) {
       return Response.json({ documents: documentsInCollection });
     }
 
+    if (init.method === "PATCH") {
+      const path = resourcePath(url);
+      const value = JSON.parse(init.body);
+      const document = {
+        name: value.name,
+        fields: value.fields,
+        updateTime: `update-${++updateSequence}`,
+      };
+      documents.set(path, document);
+      version += 1;
+      return Response.json(structuredClone(document));
+    }
+
     if (init.method === "POST") {
       throw new Error(`Unexpected POST request: ${url}`);
     }
@@ -1402,6 +1415,101 @@ function expireAutoPick(draftId) {
   });
 }
 
+{
+  const draftId = "PRESENCE-TEST";
+  seedAutoPick(draftId, { status: "paused" });
+
+  await operation("player-1", "draft.presence", { draftId });
+  const presencePath = [...firestore.documents.keys()].find((path) =>
+    path.startsWith(`draftPrivate/${draftId}/presence/`),
+  );
+  assert.ok(presencePath);
+  const presence = firestore.read(presencePath);
+  assert.equal(presence.userId, "player-1");
+  assert.ok(Date.parse(presence.lastSeenAt.value) > 0);
+  await operation("player-1", "draft.presence", { draftId });
+  assert.equal([...firestore.documents.keys()].filter((path) =>
+    path.startsWith(`draftPrivate/${draftId}/presence/`),
+  ).length, 1);
+
+  await assert.rejects(
+    operation("stranger", "draft.presence", { draftId }),
+    (error) => error.status === 403,
+  );
+  await assert.rejects(
+    operation("owner", "draft.presence", { draftId }),
+    (error) => error.status === 403,
+  );
+  assert.equal([...firestore.documents.keys()].filter((path) =>
+    path.startsWith(`draftPrivate/${draftId}/presence/`),
+  ).length, 1);
+  console.log("✓ Presence writes are server-authorized, private, and limited to the assigned participant");
+}
+
+{
+  const draftId = "PAUSE-RESUME";
+  const originalStartedAt = new Date(Date.now() - 37_000).toISOString();
+  seedAutoPick(draftId, {
+    turnDurationSeconds: 120,
+    turnStartedAt: { __firestoreTimestamp: true, value: originalStartedAt },
+  });
+
+  await operation("owner", "draft.update", { draftId, updates: { status: "paused" } });
+  const paused = firestore.read(`publicDrafts/${draftId}`);
+  assert.equal(paused.status, "paused");
+  assert.equal(paused.currentPickIndex, 0);
+  assert.ok(paused.pausedTurnRemainingSeconds >= 82 && paused.pausedTurnRemainingSeconds <= 83);
+
+  const immediateWhilePaused = await runImmediateDraftPick(
+    env, { draftId, userId: "player-1", expectedPickIndex: 0 }, firestore.fetchMock,
+  );
+  const cronWhilePaused = await runExpiredDraftPicks(env, firestore.fetchMock);
+  assert.equal(immediateWhilePaused.status, "changed");
+  assert.equal(cronWhilePaused.candidates, 0);
+  assert.equal(firestore.read(`publicDrafts/${draftId}`).currentPickIndex, 0);
+
+  for (let cycle = 0; cycle < 2; cycle += 1) {
+    const remainingBeforeResume = firestore.read(`publicDrafts/${draftId}`).pausedTurnRemainingSeconds;
+    await operation("owner", "draft.update", { draftId, updates: { status: "drafting" } });
+    const resumed = firestore.read(`publicDrafts/${draftId}`);
+    const resumedStartedAt = resumed.turnStartedAt?.value ?? resumed.turnStartedAt;
+    assert.equal(resumed.status, "drafting");
+    assert.equal(resumed.currentPickIndex, 0);
+    assert.equal(resumed.pausedTurnRemainingSeconds, undefined);
+    assert.notEqual(resumedStartedAt, originalStartedAt);
+    const resumedRemaining = Math.ceil(
+      (Date.parse(resumedStartedAt) + 120_000 - Date.now()) / 1000,
+    );
+    assert.ok(resumedRemaining >= remainingBeforeResume - 1);
+    assert.ok(resumedRemaining <= remainingBeforeResume);
+
+    if (cycle === 0) {
+      await operation("owner", "draft.update", { draftId, updates: { status: "paused" } });
+      const pausedAgain = firestore.read(`publicDrafts/${draftId}`);
+      assert.equal(pausedAgain.currentPickIndex, 0);
+      assert.ok(pausedAgain.pausedTurnRemainingSeconds <= remainingBeforeResume);
+    }
+  }
+  console.log("✓ Pause/resume preserves remaining time and current pick across repeated cycles; immediate and Cron autopicks stay idle while paused");
+}
+
+{
+  const draftId = "LEGACY-PAUSED";
+  seedAutoPick(draftId, {
+    status: "paused",
+    turnStartedAt: { __firestoreTimestamp: true, value: new Date(Date.now() - 60_000).toISOString() },
+  });
+  await operation("owner", "draft.update", { draftId, updates: { status: "drafting" } });
+
+  const resumed = firestore.read(`publicDrafts/${draftId}`);
+  const resumedStartedAt = resumed.turnStartedAt?.value ?? resumed.turnStartedAt;
+  const remainingSeconds = Math.ceil((Date.parse(resumedStartedAt) + 15_000 - Date.now()) / 1000);
+  assert.equal(resumed.status, "drafting");
+  assert.equal(resumed.pausedTurnRemainingSeconds, undefined);
+  assert.ok(remainingSeconds >= 14 && remainingSeconds <= 15);
+  console.log("✓ Legacy paused drafts without saved time resume with a fresh turn duration");
+}
+
 const adminPickFixtureTimer = {
   turnDurationSeconds: 15,
   turnStartedAt: { __firestoreTimestamp: true, value: new Date().toISOString() },
@@ -1858,41 +1966,96 @@ console.log("✓ Organizer participant updates keep PINs out of public draft dat
 
 firestore.seed("publicDrafts/DRAW", {
   title: "Draw test",
+  sport: "NHL",
   status: "waiting",
-  participantCount: 2,
+  participantCount: 3,
   participantOrderDrawn: false,
+  pickOrder: Array.from({ length: 32 }, (_, index) => index % 3),
+  draftItems: getTeamsForSport("NHL"),
+  availableItemIds: getTeamsForSport("NHL").map((team) => team.id),
+  teamRanking: getTeamsForSport("NHL").map((team) => team.id),
   participants: [
     { id: "p1", name: "Player One", picks: [] },
     { id: "p2", name: "Player Two", picks: [] },
+    { id: "p3", name: "Player One second position", picks: [] },
   ],
 });
 firestore.seed("draftPrivate/DRAW", {
   ownerUserId: "owner",
   participants: [
-    { userId: "player-1", email: "player1@example.test" },
-    { userId: "player-2", email: "player2@example.test" },
+    { userId: "player-1", participantId: "p1", email: "player1@example.test" },
+    { userId: "player-2", participantId: "p2", email: "player2@example.test" },
+    { userId: "player-1", participantId: "p3", email: "player1@example.test" },
   ],
   playerPriorities: {},
 });
 const drawPayload = {
   draftId: "DRAW",
-  expectedParticipantIds: ["p1", "p2"],
-  participants: [
-    { id: "p2", name: "Player Two", userId: "player-2", picks: [] },
-    { id: "p1", name: "Player One", userId: "player-1", picks: [] },
-  ],
+  expectedParticipantIds: ["p1", "p2", "p3"],
 };
 const concurrentDraws = await Promise.allSettled([
   operation("owner", "draft.draw", drawPayload),
   operation("owner", "draft.draw", drawPayload),
 ]);
 assert.equal(concurrentDraws.filter((result) => result.status === "fulfilled").length, 1);
+const drawnPublicParticipants = firestore.read("publicDrafts/DRAW").participants;
+const drawnPrivateParticipants = firestore.read("draftPrivate/DRAW").participants;
+const drawnTimestamp = firestore.read("publicDrafts/DRAW").participantDrawStartedAt.value;
 assert.equal(firestore.read("publicDrafts/DRAW").participantOrderDrawn, true);
+assert.ok(Date.parse(drawnTimestamp) > 0);
+assert.deepEqual(
+  new Set(drawnPublicParticipants.map((participant) => participant.id)),
+  new Set(["p1", "p2", "p3"]),
+);
+assert.deepEqual(
+  drawnPublicParticipants.map((participant) => participant.id),
+  drawnPrivateParticipants.map((participant) => participant.participantId),
+);
+assert.deepEqual(
+  Object.fromEntries(drawnPrivateParticipants.map((participant) => [participant.participantId, participant.userId])),
+  { p1: "player-1", p2: "player-2", p3: "player-1" },
+);
+assert.equal(Object.hasOwn(drawPayload, "participants"), false);
+await assert.rejects(
+  operation("owner", "draft.draw", drawPayload),
+  (error) => error.status === 409,
+);
+await assert.rejects(
+  operation("owner", "draft.update", {
+    draftId: "DRAW",
+    updates: { participants: [...drawnPublicParticipants].reverse() },
+  }),
+  (error) => error.status === 409,
+);
+const drawAccess = await operation("owner", "draft.access", { draftId: "DRAW" });
+const drawStartPayload = {
+  draftId: "DRAW",
+  expectedParticipants: drawAccess.participants,
+  expectedTeamRanking: getTeamsForSport("NHL").map((team) => team.id),
+  teamRanking: getTeamsForSport("NHL").map((team) => team.id),
+};
+await assert.rejects(
+  operation("owner", "draft.start", {
+    ...drawStartPayload,
+    participants: [...drawAccess.participants].reverse(),
+  }),
+  (error) => error.status === 409,
+);
+await operation("owner", "draft.start", {
+  ...drawStartPayload,
+  participants: drawAccess.participants,
+});
+assert.equal(firestore.read("publicDrafts/DRAW").status, "drafting");
+assert.equal(firestore.read("publicDrafts/DRAW").participantOrderDrawn, true);
+assert.equal(
+  firestore.read("publicDrafts/DRAW").participantDrawStartedAt.value,
+  drawnTimestamp,
+);
 assert.deepEqual(
   firestore.read("publicDrafts/DRAW").participants.map((participant) => participant.id),
-  ["p2", "p1"],
+  drawnPublicParticipants.map((participant) => participant.id),
 );
-console.log("✓ Concurrent organizer draws save one immutable participant order");
+console.log("✓ Concurrent server draws create one immutable permutation, preserve repeated-player assignments and cannot be reordered via update/start");
 
 firestore.seed("publicDrafts/NO-RANKING", {
   title: "Draft without ranking",
